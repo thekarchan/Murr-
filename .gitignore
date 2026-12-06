@@ -1,0 +1,19 @@
+/.build/
+/DerivedData/
+/dist/
+/.codex/
+/script/
+/artifacts/
+.DS_Store
+xcuserdata/
+*.xcuserstate
+
+# Private development materials
+AGENTS.md
+*PROMPTS.md
+**/prompts/
+**/PROMPTS/
+
+# Local tooling configuration
+.*assistant*/
+*.private.md

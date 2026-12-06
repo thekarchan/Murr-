@@ -1,0 +1,336 @@
+import AppKit
+import AVFoundation
+import Carbon
+import ServiceManagement
+import SwiftUI
+
+struct SettingsView: View {
+    @Bindable var controller: MurrController
+    @Environment(\.appearsActive) private var appearsActive
+    @State private var section: SettingsSection? = .general
+    @State private var columns = NavigationSplitViewVisibility.all
+    @State private var failure: String?
+    @State private var login = SMAppService.mainApp.status == .enabled
+    @State private var fontSelection = FontSelection()
+    @State private var devices: [AudioDeviceOption] = []
+    @State private var hotKeyEditor: ShortcutAction?
+    @State private var shortcutMonitor: Any?
+
+    var body: some View {
+        let currentSection = section ?? .general
+        NavigationSplitView(columnVisibility: $columns) {
+            List(selection: $section) {
+                Section {
+                    ForEach(SettingsSection.allCases) { item in
+                        Label(item.rawValue, systemImage: item.symbol)
+                            .tag(item)
+                    }
+                } header: {
+                    Color.clear
+                        .frame(height: 0)
+                        .accessibilityHidden(true)
+                }
+                .collapsible(false)
+            }
+            .listStyle(.sidebar)
+            .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 240)
+        } detail: {
+            Group {
+                switch currentSection {
+                case .general: general
+                case .language: languages
+                case .appearance: appearance
+                case .audio: audio
+                case .models: ModelSettings(controller: controller)
+                }
+            }
+            .navigationTitle(currentSection.rawValue)
+        }
+        .frame(minWidth: 700, minHeight: 480)
+        .onAppear(perform: refreshPermissions)
+        .onChange(of: appearsActive) { _, active in
+            if active { refreshPermissions() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshPermissions()
+        }
+        .onDisappear(perform: stopRecordingShortcut)
+        .alert("Murr Settings", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(failure ?? "") }
+    }
+
+    private var general: some View {
+        Form {
+            Section("Startup") {
+                Toggle("Open at Login", isOn: $login)
+                    .onChange(of: login) { _, value in
+                        do {
+                            if value { try SMAppService.mainApp.register() }
+                            else { try SMAppService.mainApp.unregister() }
+                        } catch { failure = error.localizedDescription }
+                    }
+            }
+            Section("Caption Window") {
+                Toggle("Always on Top", isOn: $controller.preferences.pinned)
+                Toggle("Hide on Desktop When Paused", isOn: $controller.preferences.hideWhenPaused)
+            }
+            Section("Global Shortcuts") {
+                ForEach(ShortcutAction.allCases) { action in
+                    LabeledContent(action.label) {
+                        Button(hotKeyEditor == action ? "Press Shortcut…" : controller.preferences.hotKey(action).label) {
+                            record(action)
+                        }
+                        .monospaced()
+                        .accessibilityLabel("Shortcut for \(action.label)")
+                        if controller.shortcutErrors.contains(action) {
+                            Image(systemName: "exclamationmark.triangle")
+                                .foregroundStyle(.orange)
+                                .help("This shortcut could not be registered. Choose a different combination.")
+                                .accessibilityLabel("Shortcut unavailable")
+                        }
+                    }
+                }
+                if !controller.preferences.shortcuts.isEmpty {
+                    Button("Restore Shortcuts") { controller.preferences.shortcuts = [:] }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var languages: some View {
+        Form {
+            Section("Recognition and Translation") {
+                languagePicker("Source Language", selection: $controller.preferences.sourceLanguage, automatic: true)
+                if controller.preferences.sourceLanguage == "auto" {
+                    Toggle("Show Detected Language Changes", isOn: $controller.preferences.languageNotices)
+                }
+                Toggle("Translate Captions", isOn: $controller.preferences.translates)
+                if controller.preferences.translates {
+                    languagePicker("Target Language", selection: $controller.preferences.targetLanguage, automatic: false)
+                    Picker("Show", selection: $controller.preferences.captionMode) {
+                        ForEach(CaptionMode.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var appearance: some View {
+        let style = controller.preferences.appearance
+        let previewMode: CaptionMode = controller.preferences.translates ? controller.preferences.captionMode : .bilingual
+        return Form {
+            Section("Preview") {
+                CaptionText(original: "The sound of words", translated: "听见每一句话", mode: previewMode,
+                            appearance: style, width: 450)
+                    .frame(maxWidth: .infinity, minHeight: 82)
+                    .padding(8)
+                    .background(style.background.color.opacity(style.backgroundOpacity), in: RoundedRectangle(cornerRadius: 12))
+            }
+            Section("Typography") {
+                LabeledContent("Font") {
+                    Button(style.fontName ?? "System Font") {
+                        fontSelection.open(current: style.fontName) { controller.preferences.appearance.fontName = $0 }
+                    }
+                    if style.fontName != nil { Button("Use System Font") { controller.preferences.appearance.fontName = nil } }
+                }
+                sizeSlider("Original Size", value: $controller.preferences.appearance.originalSize)
+                sizeSlider("Translation Size", value: $controller.preferences.appearance.translationSize)
+                Stepper("Maximum Lines per Segment: \(style.lines)", value: $controller.preferences.appearance.lines, in: 1...6)
+            }
+            Section("Colors") {
+                colorRow("Original", color: $controller.preferences.appearance.originalColor,
+                         opacity: $controller.preferences.appearance.originalOpacity)
+                colorRow("Translation", color: $controller.preferences.appearance.translationColor,
+                         opacity: $controller.preferences.appearance.translationOpacity)
+                colorRow("Background", color: $controller.preferences.appearance.background,
+                         opacity: $controller.preferences.appearance.backgroundOpacity)
+                if style != CaptionAppearance() {
+                    Button("Restore Appearance") { controller.preferences.appearance = CaptionAppearance() }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var audio: some View {
+        let mode = controller.preferences.mode
+        let permissions = controller.permissions
+        return Form {
+            Section("Input") {
+                Picker("Audio Source", selection: Binding(get: { controller.preferences.mode }, set: { nextMode in
+                    var source = controller.preferences.input
+                    source.mode = nextMode
+                    controller.chooseSource(source)
+                    permissions.refresh()
+                })) {
+                    ForEach(InputMode.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .disabled(controller.phase.busy)
+                if mode.usesMicrophone {
+                    Picker("Microphone", selection: Binding(get: { controller.preferences.microphoneUID ?? "" }, set: { uid in
+                        var source = controller.preferences.input
+                        source.deviceUID = uid.isEmpty ? nil : uid
+                        controller.chooseSource(source)
+                    })) {
+                        Text("System Default").tag("")
+                        if let saved = controller.preferences.microphoneUID, !devices.contains(where: { $0.uid == saved }) {
+                            Text("Disconnected Microphone").tag(saved)
+                        }
+                        ForEach(devices) { Text($0.name).tag($0.uid) }
+                    }
+                    .disabled(controller.phase.busy)
+                }
+            }
+            Section("Permissions") {
+                if mode.usesMicrophone {
+                    LabeledContent("Microphone") {
+                        switch permissions.microphone {
+                        case .authorized, .prompted:
+                            Label("Allowed", systemImage: "checkmark.circle").foregroundStyle(.secondary)
+                        case .notDetermined:
+                            if permissions.requestingMicrophone {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Button("Allow") { Task { await permissions.requestMicrophone() } }
+                            }
+                        case .denied:
+                            Button("Open Microphone Settings") { permissions.openMicrophoneSettings() }
+                        }
+                    }
+                }
+                if mode.usesSystem {
+                    LabeledContent("System Audio Recording") {
+                        switch permissions.systemAudio {
+                        case .authorized, .prompted:
+                            Label("Allowed", systemImage: "checkmark.circle").foregroundStyle(.secondary)
+                        case .notDetermined:
+                            if permissions.requestingSystemAudio {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Button("Request Access") { Task { await permissions.requestSystemAudio() } }
+                                    .disabled(controller.phase.busy || controller.phase.isListening)
+                            }
+                        case .denied:
+                            Label("Check Settings", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                        }
+                        Button("Open System Settings") { permissions.openSystemAudioSettings() }
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear(perform: refreshPermissions)
+        .task {
+            for await updated in AudioDevices.inputStream() {
+                devices = updated
+            }
+        }
+    }
+
+    private func sizeSlider(_ title: String, value: Binding<Double>) -> some View {
+        LabeledContent(title) {
+            Slider(value: value, in: 12...56, step: 1).accessibilityLabel(title)
+            Text("\(Int(value.wrappedValue)) pt").monospacedDigit().frame(width: 42, alignment: .trailing)
+        }
+    }
+
+    private func colorRow(_ title: String, color: Binding<ColorValue>, opacity: Binding<Double>) -> some View {
+        HStack(spacing: 12) {
+            Text(title).frame(width: 86, alignment: .leading)
+            ColorPicker(title, selection: Binding(get: { color.wrappedValue.color }, set: { color.wrappedValue = ColorValue($0) }),
+                        supportsOpacity: false).labelsHidden()
+            Slider(value: opacity, in: 0...1, step: 0.01).accessibilityLabel("\(title) Opacity")
+            Text("\(Int((opacity.wrappedValue * 100).rounded()))%").monospacedDigit().frame(width: 42, alignment: .trailing)
+        }
+    }
+
+    private func refreshPermissions() {
+        controller.permissions.refresh()
+    }
+
+    private func record(_ action: ShortcutAction) {
+        stopRecordingShortcut()
+        hotKeyEditor = action
+        shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if event.keyCode == UInt16(kVK_Escape), event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty {
+                stopRecordingShortcut()
+                return nil
+            }
+            let allowed = event.modifierFlags.intersection([.control, .option, .command, .shift])
+            guard allowed.contains(.control) || allowed.contains(.option) || allowed.contains(.command) else {
+                NSSound.beep()
+                return nil
+            }
+            var modifiers: UInt32 = 0
+            if allowed.contains(.control) { modifiers |= UInt32(controlKey) }
+            if allowed.contains(.option) { modifiers |= UInt32(optionKey) }
+            if allowed.contains(.shift) { modifiers |= UInt32(shiftKey) }
+            if allowed.contains(.command) { modifiers |= UInt32(cmdKey) }
+            controller.preferences.shortcuts[action] = HotKey(code: UInt32(event.keyCode), modifiers: modifiers)
+            stopRecordingShortcut()
+            return nil
+        }
+    }
+
+    private func stopRecordingShortcut() {
+        if let shortcutMonitor { NSEvent.removeMonitor(shortcutMonitor) }
+        shortcutMonitor = nil
+        hotKeyEditor = nil
+    }
+}
+
+private enum SettingsSection: String, CaseIterable, Identifiable {
+    case general = "General"
+    case language = "Language"
+    case appearance = "Appearance"
+    case audio = "Audio"
+    case models = "Models"
+
+    var id: Self { self }
+
+    var symbol: String {
+        switch self {
+        case .general: "gearshape"
+        case .language: "globe"
+        case .appearance: "paintbrush"
+        case .audio: "waveform"
+        case .models: "cpu"
+        }
+    }
+}
+
+func languagePicker(_ title: String, selection: Binding<String>, automatic: Bool,
+                    choices: [String] = LanguageChoice.common) -> some View {
+    Picker(title, selection: selection) {
+        if automatic { Text("Detect Automatically").tag("auto") }
+        ForEach(Array(Set(choices + (selection.wrappedValue == "auto" ? [] : [selection.wrappedValue])))
+            .map { LanguageChoice(id: $0) }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }) {
+            Text($0.name).tag($0.id)
+        }
+    }
+}
+
+@MainActor
+private final class FontSelection: NSObject, NSFontChanging {
+    private var callback: ((String) -> Void)?
+    private var base = NSFont.systemFont(ofSize: 20)
+
+    func open(current: String?, select: @escaping (String) -> Void) {
+        callback = select
+        base = current.flatMap { NSFont(name: $0, size: 20) } ?? .systemFont(ofSize: 20)
+        let fonts = NSFontManager.shared
+        fonts.target = self
+        fonts.setSelectedFont(base, isMultiple: false)
+        fonts.orderFrontFontPanel(nil)
+    }
+
+    func changeFont(_ sender: NSFontManager?) {
+        if let font = sender?.convert(base) {
+            base = font
+            callback?(font.fontName)
+        }
+    }
+}
