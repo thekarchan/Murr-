@@ -34,7 +34,7 @@ enum RecognitionSetup: Sendable {
         if options.engine == .automatic, senseSupports, await models.installed(.senseVoice) {
             return .segmented(.senseVoice, language)
         }
-        if options.engine != .apple, await models.installed(options.model) {
+        if options.engine != .apple, options.model != .senseVoice || senseSupports, await models.installed(options.model) {
             if LanguageChoice.base(language) != "yue" || options.model == .turbo {
                 return .segmented(options.model, language)
             }
@@ -262,24 +262,26 @@ enum SpeechRecognizer {
         }
     }
 
+    private static let pcm16kFormat = AVAudioFormat(standardFormatWithSampleRate: Double(AudioFrame.rate), channels: 1)
+
     private static func runLegacy(language: String, frames: AsyncStream<SpeechFrame>,
                                   emit: @escaping @Sendable (RecognitionEvent) async throws -> Void) async throws {
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: language == "yue-HK" ? "zh-HK" : language)),
+              recognizer.supportsOnDeviceRecognition else { throw MurrError("The on-device speech model is unavailable.") }
         var phrase = PhraseAccumulator(firstDraftSamples: 6_400, interimStepSamples: 7_200, silenceThreshold: 5_600)
         for await value in frames {
             try Task.checkCancellation()
             if value.beginsArchive, let completed = phrase.split() {
-                try await recognizeLegacy(completed, language: language, emit: emit)
+                try await recognizeLegacy(completed, with: recognizer, language: language, emit: emit)
             }
             guard let work = phrase.add(value, interim: true) else { continue }
-            try await recognizeLegacy(work, language: language, emit: emit)
+            try await recognizeLegacy(work, with: recognizer, language: language, emit: emit)
         }
-        if let work = phrase.complete() { try await recognizeLegacy(work, language: language, emit: emit) }
+        if let work = phrase.complete() { try await recognizeLegacy(work, with: recognizer, language: language, emit: emit) }
     }
 
-    private static func recognizeLegacy(_ phrase: SpeechPhrase, language: String,
+    private static func recognizeLegacy(_ phrase: SpeechPhrase, with recognizer: SFSpeechRecognizer, language: String,
                                         emit: @escaping @Sendable (RecognitionEvent) async throws -> Void) async throws {
-        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: language == "yue-HK" ? "zh-HK" : language)),
-              recognizer.supportsOnDeviceRecognition else { throw MurrError("The on-device speech model is unavailable.") }
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = false
@@ -309,7 +311,7 @@ enum SpeechRecognizer {
     }
 
     private static func makeBuffer(_ samples: [Float]) throws -> AVAudioPCMBuffer {
-        guard let format = AVAudioFormat(standardFormatWithSampleRate: Double(AudioFrame.rate), channels: 1),
+        guard let format = pcm16kFormat,
               let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
               let target = buffer.floatChannelData?[0] else { throw MurrError("Could not prepare audio for speech recognition.") }
         buffer.frameLength = AVAudioFrameCount(samples.count)
@@ -330,8 +332,13 @@ struct SpeechPhrase {
     let final: Bool
 }
 
-private struct PhraseAccumulator {
-    private var lead: [Float] = []
+struct PhraseAccumulator {
+    static let leadCapacity = 2_400
+    static let minimumVoicedSamples = 2_080
+
+    private var leadRing = [Float](repeating: 0, count: leadCapacity)
+    private var leadWrite = 0
+    private var leadCount = 0
     private var samples: [Float] = []
     private var start = 0.0
     private var silence = 0
@@ -351,19 +358,18 @@ private struct PhraseAccumulator {
         let frame = value.frame
         if samples.isEmpty {
             guard value.voiced else {
-                lead.append(contentsOf: frame.samples)
-                if lead.count > 2_400 { lead.removeFirst(lead.count - 2_400) }
+                appendLead(frame.samples)
                 return nil
             }
-            start = max(0, frame.time - Double(lead.count) / Double(AudioFrame.rate))
-            samples = lead
-            lead.removeAll(keepingCapacity: true)
+            start = max(0, frame.time - Double(leadCount) / Double(AudioFrame.rate))
+            drainLeadIntoSamples()
         }
         samples.append(contentsOf: frame.samples)
         silence = value.voiced ? 0 : silence + frame.samples.count
         let effectiveSilence = samples.count >= 40_000 ? min(silenceThreshold, 2_880) : silenceThreshold
         if silence >= effectiveSilence || samples.count >= 60_800 { return complete() }
-        if interim, samples.count >= nextInterim {
+        // Guarding interim drafts on minimumVoicedSamples guarantees complete() can never discard an already-emitted draft.
+        if interim, samples.count >= nextInterim, samples.count - silence >= Self.minimumVoicedSamples {
             nextInterim = samples.count + interimStepSamples
             return SpeechPhrase(start: start, samples: samples, final: false)
         }
@@ -371,7 +377,8 @@ private struct PhraseAccumulator {
     }
 
     mutating func split() -> SpeechPhrase? {
-        lead.removeAll(keepingCapacity: true)
+        leadCount = 0
+        leadWrite = 0
         return complete()
     }
 
@@ -381,9 +388,42 @@ private struct PhraseAccumulator {
             silence = 0
             nextInterim = firstDraftSamples
         }
-        guard samples.count - silence >= 2_080 else { return nil }
-        if silence > 2_400 { samples.removeLast(silence - 2_400) }
+        guard samples.count - silence >= Self.minimumVoicedSamples else { return nil }
+        if silence > Self.leadCapacity { samples.removeLast(silence - Self.leadCapacity) }
         return SpeechPhrase(start: start, samples: samples, final: true)
+    }
+
+    private mutating func appendLead(_ input: [Float]) {
+        guard !input.isEmpty else { return }
+        let cap = Self.leadCapacity
+        if input.count >= cap {
+            leadRing.replaceSubrange(0..<cap, with: input[(input.count - cap)...])
+            leadWrite = 0
+            leadCount = cap
+            return
+        }
+        let firstChunk = min(input.count, cap - leadWrite)
+        leadRing.replaceSubrange(leadWrite..<(leadWrite + firstChunk), with: input[0..<firstChunk])
+        let remaining = input.count - firstChunk
+        if remaining > 0 {
+            leadRing.replaceSubrange(0..<remaining, with: input[firstChunk..<input.count])
+        }
+        leadWrite = (leadWrite + input.count) % cap
+        leadCount = min(cap, leadCount + input.count)
+    }
+
+    private mutating func drainLeadIntoSamples() {
+        guard leadCount > 0 else { return }
+        let cap = Self.leadCapacity
+        let readStart = (leadWrite - leadCount + cap) % cap
+        let firstChunk = min(leadCount, cap - readStart)
+        samples.reserveCapacity(leadCount + 1_024)
+        samples.append(contentsOf: leadRing[readStart..<(readStart + firstChunk)])
+        if leadCount > firstChunk {
+            samples.append(contentsOf: leadRing[0..<(leadCount - firstChunk)])
+        }
+        leadCount = 0
+        leadWrite = 0
     }
 }
 

@@ -74,15 +74,15 @@ final class AudioRoute: Sendable {
 
     func publish(_ frame: AudioFrame, from endpoint: UUID) -> Bool {
         routes.withLock { state in
-            var accepted = true
+            var previousAccepted = true
             if state.previous?.endpoints.contains(endpoint) == true {
                 let cutoff = state.current?.start ?? .infinity
-                accepted = state.previous?.publish(frame, before: cutoff) ?? true
+                previousAccepted = state.previous?.publish(frame, before: cutoff) ?? true
             }
             if state.current?.endpoints.contains(endpoint) == true {
-                return (state.current?.publish(frame) ?? true) && accepted
+                return state.current?.publish(frame) ?? true
             }
-            return accepted
+            return previousAccepted
         }
     }
 
@@ -201,6 +201,7 @@ struct VoiceGate {
             if voiced || wakesFromSilence {
                 if !active {
                     active = true
+                    unvoicedDuration = 0
                     return (SpeechFrame(frame: frame, voiced: voiced), true)
                 }
                 if !voiced, unvoicedDuration >= 5.0 {

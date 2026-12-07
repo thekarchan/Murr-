@@ -14,6 +14,25 @@ struct CaptionAppearance: Codable, Equatable {
     var backgroundOpacity = 0.85
     var lines = 2
 
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        fontName = try? container.decodeIfPresent(String.self, forKey: .fontName)
+        originalSize = Self.clampSize((try? container.decodeIfPresent(Double.self, forKey: .originalSize)) ?? 20.0)
+        translationSize = Self.clampSize((try? container.decodeIfPresent(Double.self, forKey: .translationSize)) ?? 20.0)
+        originalColor = (try? container.decodeIfPresent(ColorValue.self, forKey: .originalColor)) ?? ColorValue(red: 1, green: 1, blue: 1)
+        translationColor = (try? container.decodeIfPresent(ColorValue.self, forKey: .translationColor)) ?? ColorValue(red: 0.741, green: 0.741, blue: 0.741)
+        background = (try? container.decodeIfPresent(ColorValue.self, forKey: .background)) ?? ColorValue(red: 0.125, green: 0.125, blue: 0.125)
+        originalOpacity = Self.clampUnit((try? container.decodeIfPresent(Double.self, forKey: .originalOpacity)) ?? 1.0)
+        translationOpacity = Self.clampUnit((try? container.decodeIfPresent(Double.self, forKey: .translationOpacity)) ?? 1.0)
+        backgroundOpacity = Self.clampUnit((try? container.decodeIfPresent(Double.self, forKey: .backgroundOpacity)) ?? 0.85)
+        lines = max(1, min(8, (try? container.decodeIfPresent(Int.self, forKey: .lines)) ?? 2))
+    }
+
+    private static func clampSize(_ value: Double) -> Double { value.isFinite ? min(72, max(10, value)) : 20.0 }
+    private static func clampUnit(_ value: Double) -> Double { value.isFinite ? min(1, max(0, value)) : 1.0 }
+
     func font(size: Double) -> Font {
         if let fontName, NSFont(name: fontName, size: size) != nil {
             return .custom(fontName, size: size)
@@ -29,14 +48,10 @@ struct ColorValue: Codable, Equatable {
 
     var color: Color { Color(red: red, green: green, blue: blue) }
 
-    var hex: String {
-        String(format: "%02X%02X%02X", Int((red * 255).rounded()), Int((green * 255).rounded()), Int((blue * 255).rounded()))
-    }
-
     init(red: Double, green: Double, blue: Double) {
-        self.red = red
-        self.green = green
-        self.blue = blue
+        self.red = red.isFinite ? min(1, max(0, red)) : 1
+        self.green = green.isFinite ? min(1, max(0, green)) : 1
+        self.blue = blue.isFinite ? min(1, max(0, blue)) : 1
     }
 
     init(_ color: Color) {
@@ -106,6 +121,19 @@ struct HotKey: Equatable, Codable {
         return String(utf16CodeUnits: characters, count: length).uppercased()
     }
 
+    var menuKeyEquivalent: String? {
+        switch Int(code) {
+        case kVK_Space: return " "
+        case kVK_Return: return "\r"
+        case kVK_Tab: return "\t"
+        case kVK_Escape: return "\u{1b}"
+        case kVK_Delete: return "\u{8}"
+        default:
+            let name = keyName
+            return name.count == 1 ? name.lowercased() : nil
+        }
+    }
+
     var label: String {
         let flags = modifierFlags
         var text = ""
@@ -117,7 +145,7 @@ struct HotKey: Equatable, Codable {
     }
 }
 
-struct Preferences: Codable {
+struct Preferences: Codable, Equatable {
     var mode = InputMode.system
     var microphoneUID: String?
     var pinned = true
@@ -143,20 +171,20 @@ struct Preferences: Codable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        mode = try container.decodeIfPresent(InputMode.self, forKey: .mode) ?? .system
-        microphoneUID = try container.decodeIfPresent(String.self, forKey: .microphoneUID)
-        pinned = try container.decodeIfPresent(Bool.self, forKey: .pinned) ?? true
-        hideWhenPaused = try container.decodeIfPresent(Bool.self, forKey: .hideWhenPaused) ?? false
-        captionMode = try container.decodeIfPresent(CaptionMode.self, forKey: .captionMode) ?? .bilingual
-        appearance = try container.decodeIfPresent(CaptionAppearance.self, forKey: .appearance) ?? CaptionAppearance()
-        sourceLanguage = try container.decodeIfPresent(String.self, forKey: .sourceLanguage) ?? "auto"
-        targetLanguage = try container.decodeIfPresent(String.self, forKey: .targetLanguage) ?? "zh-CN"
-        translates = try container.decodeIfPresent(Bool.self, forKey: .translates) ?? false
-        languageNotices = try container.decodeIfPresent(Bool.self, forKey: .languageNotices) ?? true
-        engine = try container.decodeIfPresent(SpeechEngine.self, forKey: .engine) ?? .automatic
-        model = try container.decodeIfPresent(SpeechModel.self, forKey: .model) ?? .tiny
-        lowLatency = try container.decodeIfPresent(Bool.self, forKey: .lowLatency) ?? true
-        shortcuts = try container.decodeIfPresent([ShortcutAction: HotKey].self, forKey: .shortcuts) ?? [:]
+        mode = (try? container.decodeIfPresent(InputMode.self, forKey: .mode)) ?? .system
+        microphoneUID = try? container.decodeIfPresent(String.self, forKey: .microphoneUID)
+        pinned = (try? container.decodeIfPresent(Bool.self, forKey: .pinned)) ?? true
+        hideWhenPaused = (try? container.decodeIfPresent(Bool.self, forKey: .hideWhenPaused)) ?? false
+        captionMode = (try? container.decodeIfPresent(CaptionMode.self, forKey: .captionMode)) ?? .bilingual
+        appearance = (try? container.decodeIfPresent(CaptionAppearance.self, forKey: .appearance)) ?? CaptionAppearance()
+        sourceLanguage = (try? container.decodeIfPresent(String.self, forKey: .sourceLanguage)) ?? "auto"
+        targetLanguage = (try? container.decodeIfPresent(String.self, forKey: .targetLanguage)) ?? "zh-CN"
+        translates = (try? container.decodeIfPresent(Bool.self, forKey: .translates)) ?? false
+        languageNotices = (try? container.decodeIfPresent(Bool.self, forKey: .languageNotices)) ?? true
+        engine = (try? container.decodeIfPresent(SpeechEngine.self, forKey: .engine)) ?? .automatic
+        model = (try? container.decodeIfPresent(SpeechModel.self, forKey: .model)) ?? .tiny
+        lowLatency = (try? container.decodeIfPresent(Bool.self, forKey: .lowLatency)) ?? true
+        shortcuts = (try? container.decodeIfPresent([ShortcutAction: HotKey].self, forKey: .shortcuts)) ?? [:]
     }
 
     var effectiveCaptionMode: CaptionMode { translates ? captionMode : .original }

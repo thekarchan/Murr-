@@ -284,7 +284,7 @@ struct OnboardingView: View {
                 Button(readyToStart ? "Start Captions" : "Done") {
                     permissions.onboardingCompleted = true
                     close()
-                    if !controller.phase.isListening && !controller.phase.busy {
+                    if readyToStart {
                         controller.toggleCapture()
                     }
                 }

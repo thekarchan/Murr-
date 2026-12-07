@@ -8,16 +8,17 @@ actor ArchiveStore {
     init(url: URL = MurrPaths.archive) { self.url = url }
 
     func append(_ caption: Caption, to session: ArchiveEntry) throws {
+        guard caption.start.isFinite, caption.end.isFinite else { return }
         let db = try database()
         try db.transaction {
             try insertSession(session, in: db)
             try insertCaption(caption, session: session.id, in: db)
-            try db.execute("DELETE FROM caption_checkpoints WHERE session = ? AND start >= ? AND end <= ?",
-                           [.id(session.id), .number(caption.start - 0.10), .number(caption.end + 0.12)])
+            try deleteCoveredCheckpoints(session: session.id, start: caption.start, end: caption.end, in: db)
         }
     }
 
     func replace(_ caption: Caption, in session: ArchiveEntry) throws {
+        guard caption.start.isFinite, caption.end.isFinite else { return }
         let db = try database()
         try db.transaction {
             try db.execute("""
@@ -26,9 +27,15 @@ actor ArchiveStore {
                 WHERE id = ?
                 """, [.number(caption.end), .text(caption.original), .optional(caption.translation),
                       .optional(caption.targetLanguage), .id(caption.id)])
-            try db.execute("DELETE FROM caption_checkpoints WHERE session = ? AND start >= ? AND end <= ?",
-                           [.id(session.id), .number(caption.start - 0.10), .number(caption.end + 0.12)])
+            try deleteCoveredCheckpoints(session: session.id, start: caption.start, end: caption.end, in: db)
         }
+    }
+
+    private func deleteCoveredCheckpoints(session: UUID, start: Double, end: Double, in db: Connection) throws {
+        try db.execute("""
+            DELETE FROM caption_checkpoints
+            WHERE session = ? AND ((start >= ? AND end <= ?) OR (? > start + 0.05 AND ? < end - 0.05))
+            """, [.id(session), .number(start - 0.10), .number(end + 0.12), .number(end), .number(start)])
     }
 
     func checkpoint(_ draft: Caption, in session: ArchiveEntry) throws {
@@ -66,7 +73,7 @@ actor ArchiveStore {
             values = []
         } else if hasTrigram {
             predicate = """
-                WHERE instr(lower(title), ?) > 0 OR instr(lower(source), ?) > 0
+                WHERE instr(murr_lower(title), ?) > 0 OR instr(murr_lower(source), ?) > 0
                 OR id IN (
                     SELECT c.session FROM captions_fts
                     JOIN captions c ON c.rowid = captions_fts.rowid WHERE captions_fts MATCH ?
@@ -75,9 +82,9 @@ actor ArchiveStore {
             values = [.text(literal), .text(literal), .text(phrase)]
         } else {
             predicate = """
-                WHERE instr(lower(title), ?) > 0 OR instr(lower(source), ?) > 0 OR EXISTS (
+                WHERE instr(murr_lower(title), ?) > 0 OR instr(murr_lower(source), ?) > 0 OR EXISTS (
                     SELECT 1 FROM captions WHERE session = sessions.id
-                    AND (instr(lower(original), ?) > 0 OR instr(lower(translation), ?) > 0)
+                    AND (instr(murr_lower(original), ?) > 0 OR instr(murr_lower(translation), ?) > 0)
                 )
                 """
             values = Array(repeating: .text(literal), count: 4)
@@ -229,6 +236,7 @@ private struct Row {
 
 private final class Connection {
     private let db: OpaquePointer
+    private var statements: [String: OpaquePointer] = [:]
     private(set) var hasTrigramIndex = false
 
     init(url: URL) throws {
@@ -241,7 +249,19 @@ private final class Connection {
         }
         db = opened
         sqlite3_busy_timeout(db, 3000)
-        try execute("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")
+        sqlite3_create_function_v2(db, "murr_lower", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, nil, { context, argc, argv in
+            guard argc == 1, let value = argv?[0],
+                  sqlite3_value_type(value) != SQLITE_NULL,
+                  let bytes = sqlite3_value_text(value) else {
+                sqlite3_result_null(context)
+                return
+            }
+            let text = String(decoding: UnsafeBufferPointer(start: bytes, count: Int(sqlite3_value_bytes(value))), as: UTF8.self).lowercased()
+            text.withCString { ptr in
+                sqlite3_result_text(context, ptr, Int32(text.utf8.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            }
+        }, nil, nil, nil)
+        try execute("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;")
     }
 
     func configureSearch() throws {
@@ -276,7 +296,10 @@ private final class Connection {
         hasTrigramIndex = true
     }
 
-    deinit { sqlite3_close(db) }
+    deinit {
+        for statement in statements.values { sqlite3_finalize(statement) }
+        sqlite3_close(db)
+    }
 
     func execute(_ sql: String, _ values: [SQLValue] = []) throws {
         if values.isEmpty {
@@ -287,10 +310,20 @@ private final class Connection {
     }
 
     func query(_ sql: String, _ values: [SQLValue], row: (Row) -> Void) throws {
-        var prepared: OpaquePointer?
-        try check(sqlite3_prepare_v2(db, sql, -1, &prepared, nil), expected: SQLITE_OK)
-        guard let statement = prepared else { throw MurrError("SQLite could not prepare the database query.") }
-        defer { sqlite3_finalize(statement) }
+        let statement: OpaquePointer
+        if let cached = statements[sql] {
+            statement = cached
+        } else {
+            var prepared: OpaquePointer?
+            try check(sqlite3_prepare_v2(db, sql, -1, &prepared, nil), expected: SQLITE_OK)
+            guard let prepared else { throw MurrError("SQLite could not prepare the database query.") }
+            statements[sql] = prepared
+            statement = prepared
+        }
+        defer {
+            sqlite3_reset(statement)
+            sqlite3_clear_bindings(statement)
+        }
         for (index, value) in values.enumerated() {
             try check(value.bind(to: statement, at: Int32(index + 1)), expected: SQLITE_OK)
         }

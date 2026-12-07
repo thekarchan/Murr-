@@ -18,6 +18,7 @@ final class WhisperDecoder: PhraseDecoder {
     deinit { whisper_free(context) }
 
     func decode(_ phrase: SpeechPhrase, language: String) throws -> [Caption] {
+        guard !phrase.samples.isEmpty else { return [] }
         var options = whisper_full_default_params(WHISPER_SAMPLING_GREEDY)
         options.n_threads = Int32(min(4, ProcessInfo.processInfo.activeProcessorCount))
         options.print_special = false
@@ -43,11 +44,21 @@ final class WhisperDecoder: PhraseDecoder {
             guard let value = whisper_full_get_segment_text(context, index) else { return nil }
             let text = String(cString: value).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { return nil }
-            let start = min(duration, Double(whisper_full_get_segment_t0(context, index)) / 100)
-            let end = min(duration, Double(whisper_full_get_segment_t1(context, index)) / 100)
+            let (start, end) = Self.clampedSegmentRange(
+                t0: whisper_full_get_segment_t0(context, index),
+                t1: whisper_full_get_segment_t1(context, index),
+                duration: duration
+            )
             guard end > start else { return nil }
             return Caption(start: phrase.start + start, end: phrase.start + end, original: text,
                            sourceLanguage: language == "auto" ? detected : language)
         }
+    }
+
+    static func clampedSegmentRange(t0: Int64, t1: Int64, duration: Double) -> (start: Double, end: Double) {
+        let clampedDuration = duration.isFinite ? max(0, duration) : 0
+        let start = max(0, min(clampedDuration, Double(t0) / 100))
+        let end = max(start, min(clampedDuration, Double(t1) / 100))
+        return (start, end)
     }
 }

@@ -111,6 +111,12 @@ actor AudioCapture {
         currentSource = nil
         router.finish()
     }
+
+    static func nextFrameTime(seconds: Double, expected: Double?) -> Double {
+        let clamped = seconds.isFinite ? max(0, seconds) : 0
+        guard let expected else { return clamped }
+        return abs(expected - clamped) < 0.12 ? expected : max(expected, clamped)
+    }
 }
 
 private final class SystemTap {
@@ -272,8 +278,8 @@ private final class AudioDrain: @unchecked Sendable {
     private let wake: any DispatchSourceUserDataAdd
     private let queue: DispatchQueue
     private let input: AVAudioPCMBuffer
-    private let converted: AVAudioPCMBuffer
-    private let converter: AVAudioConverter
+    private let converted: AVAudioPCMBuffer?
+    private let converter: AVAudioConverter?
     private let origin: UInt64
     private let track: CaptureTrack
     private let endpoint: UUID
@@ -282,13 +288,26 @@ private final class AudioDrain: @unchecked Sendable {
     private var nextHostTime: Double?
 
     init(rate: Double, track: CaptureTrack, origin: UInt64, endpoint: UUID, route: AudioRoute) throws {
-        guard rate.isFinite, rate > 0,
+        let targetRate = Double(AudioFrame.rate)
+        guard rate.isFinite, rate >= 1_000,
               let from = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1),
-              let to = AVAudioFormat(standardFormatWithSampleRate: Double(AudioFrame.rate), channels: 1),
-              let converter = AVAudioConverter(from: from, to: to),
-              let input = AVAudioPCMBuffer(pcmFormat: from, frameCapacity: 8192),
-              let converted = AVAudioPCMBuffer(pcmFormat: to, frameCapacity: AVAudioFrameCount(ceil(8192 * to.sampleRate / rate) + 64)),
+              let input = AVAudioPCMBuffer(pcmFormat: from, frameCapacity: AVAudioFrameCount(MRRingFrameCapacity)),
               let ring = MRRingCreate() else { throw MurrError("Could not allocate the audio buffer.") }
+
+        if rate == targetRate {
+            self.converter = nil
+            self.converted = nil
+        } else {
+            guard let to = AVAudioFormat(standardFormatWithSampleRate: targetRate, channels: 1),
+                  let converter = AVAudioConverter(from: from, to: to),
+                  let converted = AVAudioPCMBuffer(pcmFormat: to, frameCapacity: AVAudioFrameCount(ceil(Double(MRRingFrameCapacity) * targetRate / rate) + 64)) else {
+                MRRingDestroy(ring)
+                throw MurrError("Could not allocate the audio buffer.")
+            }
+            converter.primeMethod = .none
+            self.converter = converter
+            self.converted = converted
+        }
 
         self.track = track
         self.origin = origin
@@ -296,9 +315,6 @@ private final class AudioDrain: @unchecked Sendable {
         self.route = route
         self.ring = ring
         self.input = input
-        self.converted = converted
-        converter.primeMethod = .none
-        self.converter = converter
         queue = DispatchQueue(label: "org.hellokar.Murr.audio.\(track.rawValue)", qos: .userInitiated)
         wake = DispatchSource.makeUserDataAddSource(queue: queue)
         wake.setEventHandler { [weak self] in self?.drain() }
@@ -316,23 +332,29 @@ private final class AudioDrain: @unchecked Sendable {
     }
 
     private func drain() {
-        guard let scratch = input.floatChannelData?[0], let result = converted.floatChannelData?[0] else { return }
+        guard let scratch = input.floatChannelData?[0] else { return }
         if MRRingTakeOverflow(ring) { dropped = true }
         while true {
             var hostTime: UInt64 = 0
-            let frames = MRRingRead(ring, scratch, &hostTime)
+            let frames = MRRingRead(ring, scratch, UInt32(MRRingFrameCapacity), &hostTime)
             guard frames > 0 else { break }
-            input.frameLength = frames
-            var error: NSError?
-            let feed = ConverterFeed(input)
-            let status = converter.convert(to: converted, error: &error) { _, state in feed.read(state) }
-            guard status != .error else { dropped = true; continue }
+            let samples: [Float]
+            if let converter, let converted, let result = converted.floatChannelData?[0] {
+                input.frameLength = frames
+                var error: NSError?
+                let feed = ConverterFeed(input)
+                let status = converter.convert(to: converted, error: &error) { _, state in feed.read(state) }
+                guard status != .error else { dropped = true; continue }
+                samples = Array(UnsafeBufferPointer(start: result, count: Int(converted.frameLength)))
+            } else {
+                samples = Array(UnsafeBufferPointer(start: scratch, count: Int(frames)))
+            }
             if dropped, route.send(.overflow, from: endpoint) { dropped = false }
 
             let clock = hostTime == 0 ? mach_absolute_time() : hostTime
             let seconds = clock >= origin ? AVAudioTime.seconds(forHostTime: clock - origin) : 0
-            let time = nextHostTime.flatMap { abs($0 - seconds) < 0.12 ? $0 : nil } ?? seconds
-            let frame = AudioFrame(track: track, time: time, samples: Array(UnsafeBufferPointer(start: result, count: Int(converted.frameLength))))
+            let time = AudioCapture.nextFrameTime(seconds: seconds, expected: nextHostTime)
+            let frame = AudioFrame(track: track, time: time, samples: samples)
             nextHostTime = time + frame.duration
             if !frame.samples.isEmpty, !route.publish(frame, from: endpoint) { dropped = true }
         }

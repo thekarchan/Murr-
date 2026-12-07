@@ -31,6 +31,7 @@ actor CaptionSession {
     private var lastVoicedTrack: CaptureTrack?
     private var lastCaption: (segmentID: UUID, display: Caption, raw: String)?
     private var draftState: (hasDraft: Bool, mergeTargetID: UUID?) = (false, nil)
+    private var finished = false
 
     init(store: ArchiveStore, translator: LiveTranslation, entry: ArchiveEntry,
          update: @escaping @Sendable (SessionUpdate) async -> Void) {
@@ -50,6 +51,7 @@ actor CaptionSession {
     }
 
     func finish() async throws {
+        finished = true
         if let last = segments.last {
             try await store.finish(last.entry.id, at: last.entry.started.addingTimeInterval(max(0, latestTime - last.offset)))
         }
@@ -128,8 +130,7 @@ actor CaptionSession {
                    previous.segmentID == segment.entry.id,
                    LanguageChoice.base(previous.display.sourceLanguage) == LanguageChoice.base(relative.sourceLanguage),
                    relative.start - previous.display.end <= 2.0,
-                   CaptionFormatting.visualLength(previous.display.original) <= 24,
-                   CaptionFormatting.visualLength(previous.display.original) + 1 + CaptionFormatting.visualLength(text) <= 72 {
+                   CaptionFormatting.canMerge(previous.display.original, with: text) {
                     draftState = (true, previous.display.id)
                 } else {
                     draftState = (true, nil)
@@ -145,28 +146,23 @@ actor CaptionSession {
 
             let mergesWithLast = draftState.mergeTargetID != nil && draftState.mergeTargetID == lastCaption?.display.id
             await update(.draft(segment.entry.id, text, mergesWithLast))
-            if mergesWithLast, let previous = lastCaption {
-                await translator.submitDraft(
-                    rawText: previous.raw + " " + caption.original,
-                    cleanedText: previous.display.original + " " + text,
-                    sourceLanguage: caption.sourceLanguage,
-                    session: segment.entry.id,
-                    mergesWithLast: true
-                )
-            } else {
-                await translator.submitDraft(
-                    rawText: caption.original,
-                    cleanedText: text,
-                    sourceLanguage: caption.sourceLanguage,
-                    session: segment.entry.id,
-                    mergesWithLast: false
-                )
-            }
+            let draftRaw = (mergesWithLast ? lastCaption.map { $0.raw + " " } : nil) ?? ""
+            let draftClean = (mergesWithLast ? lastCaption.map { $0.display.original + " " } : nil) ?? ""
+            await translator.submitDraft(
+                rawText: draftRaw + caption.original,
+                cleanedText: draftClean + text,
+                sourceLanguage: caption.sourceLanguage,
+                session: segment.entry.id,
+                mergesWithLast: mergesWithLast
+            )
 
-            if relative.end >= (segment.checkpointEnd ?? -.infinity) + 0.75 {
-                try await store.checkpoint(relative, in: segment.entry)
-                if let saved = segments.firstIndex(where: { $0.entry.id == segment.entry.id }) {
-                    segments[saved].checkpointEnd = relative.end
+            if !finished,
+               let saved = segments.firstIndex(where: { $0.entry.id == segment.entry.id }),
+               segments[saved].entry.ended == nil,
+               relative.end >= (segments[saved].checkpointEnd ?? -.infinity) + 0.75 {
+                try await store.checkpoint(relative, in: segments[saved].entry)
+                if !finished, let current = segments.firstIndex(where: { $0.entry.id == segment.entry.id }) {
+                    segments[current].checkpointEnd = relative.end
                 }
             }
         case .clearDraft(let time, let finished):
@@ -186,72 +182,71 @@ actor CaptionSession {
             let priorDraft = draftState
             draftState = (false, nil)
             let cleaned = CaptionFormatting.clean(caption.original)
-            guard cleaned.unicodeScalars.contains(where: CharacterSet.alphanumerics.contains) else { return }
             guard let index = segments.lastIndex(where: { $0.offset <= caption.start }) else { return }
             let segment = segments[index]
+            guard cleaned.unicodeScalars.contains(where: CharacterSet.alphanumerics.contains) else {
+                if segment.checkpointEnd != nil {
+                    try await store.discardCheckpoint(in: segment.entry.id)
+                    if let saved = segments.firstIndex(where: { $0.entry.id == segment.entry.id }) {
+                        segments[saved].checkpointEnd = nil
+                    }
+                }
+                return
+            }
             let rawRelative = relativeCaption(caption, in: segment)
 
-            let shouldMerge: Bool
+            let mergePrevious: (segmentID: UUID, display: Caption, raw: String)?
             if let previous = lastCaption,
                previous.segmentID == segment.entry.id,
                LanguageChoice.base(previous.display.sourceLanguage) == LanguageChoice.base(rawRelative.sourceLanguage),
                rawRelative.start - previous.display.end <= 2.0 {
-                if priorDraft.hasDraft {
-                    let combined = CaptionFormatting.visualLength(previous.display.original) + 1 + CaptionFormatting.visualLength(cleaned)
-                    shouldMerge = priorDraft.mergeTargetID == previous.display.id && combined <= 72
-                } else {
-                    shouldMerge = CaptionFormatting.canMerge(previous.display.original, with: cleaned)
-                }
+                let allowed = priorDraft.hasDraft
+                    ? (priorDraft.mergeTargetID == previous.display.id
+                       && CaptionFormatting.visualLength(previous.display.original) + 1 + CaptionFormatting.visualLength(cleaned) <= 72)
+                    : CaptionFormatting.canMerge(previous.display.original, with: cleaned)
+                mergePrevious = allowed ? previous : nil
             } else {
-                shouldMerge = false
+                mergePrevious = nil
             }
 
-            if shouldMerge, let previous = lastCaption {
-                var mergedDisplay = previous.display
-                mergedDisplay.end = max(previous.display.end, rawRelative.end)
-                mergedDisplay.original = previous.display.original + " " + cleaned
-                let mergedRawText = previous.raw + " " + rawRelative.original
-                let cached = await translator.cachedTranslation(
-                    for: mergedRawText,
-                    cleanedText: mergedDisplay.original,
-                    sourceLanguage: rawRelative.sourceLanguage
-                )
-                mergedDisplay.translation = cached?.text
-                mergedDisplay.targetLanguage = cached?.target
-                var mergedRaw = mergedDisplay
-                mergedRaw.original = mergedRawText
-                try await store.replace(mergedDisplay, in: segment.entry)
-                if let savedIndex = segments.firstIndex(where: { $0.entry.id == segment.entry.id }),
-                   segment.entry.ended == nil, let ended = segments[savedIndex].entry.ended {
-                    try await store.finish(segment.entry.id, at: ended)
-                }
-                lastCaption = (segment.entry.id, mergedDisplay, mergedRawText)
-                await update(.replaceCaption(segment.entry.id, mergedDisplay))
-                if cached == nil {
-                    await translator.submit(mergedRaw, cleanedOriginal: mergedDisplay.original)
-                }
-                try await retire(before: caption.start)
-                return
+            var display: Caption
+            let rawText: String
+            if let previous = mergePrevious {
+                display = previous.display
+                display.end = max(previous.display.end, rawRelative.end)
+                display.original = previous.display.original + " " + cleaned
+                rawText = previous.raw + " " + rawRelative.original
+            } else {
+                display = rawRelative
+                display.original = cleaned
+                rawText = rawRelative.original
             }
 
-            var displayRelative = rawRelative
-            displayRelative.original = cleaned
             let cached = await translator.cachedTranslation(
-                for: rawRelative.original,
-                cleanedText: cleaned,
+                for: rawText,
+                cleanedText: display.original,
                 sourceLanguage: rawRelative.sourceLanguage
             )
-            displayRelative.translation = cached?.text
-            displayRelative.targetLanguage = cached?.target
-            try await store.append(displayRelative, to: segment.entry)
+            display.translation = cached?.text
+            display.targetLanguage = cached?.target
+            var rawForTranslation = display
+            rawForTranslation.original = rawText
+
+            if mergePrevious != nil {
+                try await store.replace(display, in: segment.entry)
+            } else {
+                try await store.append(display, to: segment.entry)
+            }
             if let savedIndex = segments.firstIndex(where: { $0.entry.id == segment.entry.id }),
                segment.entry.ended == nil, let ended = segments[savedIndex].entry.ended {
                 try await store.finish(segment.entry.id, at: ended)
             }
-            lastCaption = (segment.entry.id, displayRelative, rawRelative.original)
-            await update(.caption(segment.entry.id, displayRelative))
+            if segments.last?.entry.id == segment.entry.id {
+                lastCaption = (segment.entry.id, display, rawText)
+            }
+            await update(mergePrevious != nil ? .replaceCaption(segment.entry.id, display) : .caption(segment.entry.id, display))
             if cached == nil {
-                await translator.submit(rawRelative, cleanedOriginal: cleaned)
+                await translator.submit(rawForTranslation, cleanedOriginal: display.original)
             }
             try await retire(before: caption.start)
         }

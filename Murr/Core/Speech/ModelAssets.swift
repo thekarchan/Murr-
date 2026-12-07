@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import Observation
+import os
 import Speech
 
 actor ModelAssets {
@@ -182,9 +183,16 @@ final class ModelDownloads {
         progress = 0
         failure = nil
         let assets = self.assets
+        let lastReported = OSAllocatedUnfairLock(initialState: -1.0)
         downloadTask = Task { [weak self] in
             do {
                 try await assets.download(model) { [weak self] value in
+                    let shouldEmit = lastReported.withLock { last -> Bool in
+                        guard value >= 1.0 || value - last >= 0.005 else { return false }
+                        last = value
+                        return true
+                    }
+                    guard shouldEmit else { return }
                     Task { @MainActor in
                         guard let self, self.downloading == model else { return }
                         self.progress = value
@@ -207,6 +215,7 @@ final class ModelDownloads {
     }
 
     func delete(_ model: SpeechModel) {
+        guard downloading != model else { return }
         let assets = self.assets
         Task {
             do {

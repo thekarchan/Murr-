@@ -77,20 +77,23 @@ enum AudioDevices {
         return defaultInputName() ?? "Microphone"
     }
 
-    static func hasRunningSystemAudioOutput() -> Bool {
+    private static func runningOutputProcesses() -> [(pid: pid_t, bundleID: String)] {
         let ownPID = getpid()
-        for objectID in objects(system, kAudioHardwarePropertyProcessObjectList) {
+        return objects(system, kAudioHardwarePropertyProcessObjectList).compactMap { objectID in
             guard uint32(objectID, kAudioProcessPropertyIsRunningOutput) ?? 0 != 0,
-                  let pid = pidValue(objectID), pid != ownPID else { continue }
+                  let pid = pidValue(objectID), pid != ownPID else { return nil }
             let bundleID = string(objectID, kAudioProcessPropertyBundleID) ?? ""
             if bundleID.hasPrefix("com.apple.audio.")
                 || bundleID == "com.apple.systemsoundserverd"
                 || bundleID == "com.apple.audiomxd" {
-                continue
+                return nil
             }
-            return true
+            return (pid, bundleID)
         }
-        return false
+    }
+
+    static func hasRunningSystemAudioOutput() -> Bool {
+        !runningOutputProcesses().isEmpty
     }
 
     static func systemPlaybackStream() -> AsyncStream<Bool> {
@@ -142,34 +145,18 @@ enum AudioDevices {
 
     @MainActor
     static func activeSystemAudioApp() -> (name: String, icon: NSImage?)? {
-        let ownPID = getpid()
         let regularApps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
         var seen = Set<String>()
         var resolved: [(name: String, icon: NSImage?, isActive: Bool)] = []
 
-        for objectID in objects(system, kAudioHardwarePropertyProcessObjectList) {
-            guard uint32(objectID, kAudioProcessPropertyIsRunningOutput) ?? 0 != 0,
-                  let pid = pidValue(objectID), pid != ownPID else { continue }
-            let bundleID = string(objectID, kAudioProcessPropertyBundleID) ?? ""
-            if bundleID.hasPrefix("com.apple.audio.")
-                || bundleID == "com.apple.systemsoundserverd"
-                || bundleID == "com.apple.audiomxd" {
-                continue
-            }
-
-            if let app = resolveUserApp(pid: pid, bundleID: bundleID, regularApps: regularApps) {
-                if seen.insert(app.key).inserted {
-                    resolved.append((app.name, app.icon, app.isActive))
-                }
+        for process in runningOutputProcesses() {
+            if let app = resolveUserApp(pid: process.pid, bundleID: process.bundleID, regularApps: regularApps),
+               seen.insert(app.key).inserted {
+                resolved.append((app.name, app.icon, app.isActive))
             }
         }
 
-        guard !resolved.isEmpty else { return nil }
-        resolved.sort { lhs, rhs in
-            if lhs.isActive != rhs.isActive { return lhs.isActive && !rhs.isActive }
-            return false
-        }
-        let primary = resolved[0]
+        guard let primary = resolved.first(where: \.isActive) ?? resolved.first else { return nil }
         let label = resolved.count > 1 ? "\(primary.name) +\(resolved.count - 1)" : primary.name
         return (label, primary.icon)
     }
@@ -324,20 +311,20 @@ private final class PlaybackObserver: @unchecked Sendable {
         lock.lock()
         let alreadyStopped = stopped
         stopped = true
+        let listBlock = processListListener
+        processListListener = nil
+        let listeners = processListeners
+        processListeners.removeAll()
         lock.unlock()
         guard !alreadyStopped else { return }
 
-        queue.async { [self] in
-            if let listBlock = processListListener {
-                var listProperty = AudioDevices.address(kAudioHardwarePropertyProcessObjectList)
-                AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &listProperty, queue, listBlock)
-                processListListener = nil
-            }
-            var runningProperty = AudioDevices.address(kAudioProcessPropertyIsRunningOutput)
-            for (id, block) in processListeners {
-                AudioObjectRemovePropertyListenerBlock(id, &runningProperty, queue, block)
-            }
-            processListeners.removeAll()
+        if let listBlock {
+            var listProperty = AudioDevices.address(kAudioHardwarePropertyProcessObjectList)
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &listProperty, queue, listBlock)
+        }
+        var runningProperty = AudioDevices.address(kAudioProcessPropertyIsRunningOutput)
+        for (id, block) in listeners {
+            AudioObjectRemovePropertyListenerBlock(id, &runningProperty, queue, block)
         }
     }
 

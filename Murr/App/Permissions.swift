@@ -39,38 +39,32 @@ final class PermissionCenter {
     }
 
     func refresh() {
-        switch AVCaptureDevice.authorizationStatus(for: .audio) {
-        case .authorized:
-            microphone = .authorized
-        case .notDetermined:
-            microphone = .notDetermined
-        case .denied, .restricted:
-            microphone = .denied
-        @unknown default:
-            microphone = .denied
+        let nextMic: PermissionState = switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: .authorized
+        case .notDetermined: .notDetermined
+        default: .denied
         }
+        if microphone != nextMic { microphone = nextMic }
 
+        let nextSystem: PermissionState
         if CGPreflightScreenCaptureAccess() {
             systemAudioError = nil
-            systemAudio = .authorized
+            nextSystem = .authorized
         } else if systemAudioError != nil {
-            systemAudio = .denied
+            nextSystem = .denied
         } else if UserDefaults.standard.bool(forKey: Self.systemAudioRequestedKey) {
-            systemAudio = .prompted
+            nextSystem = .prompted
         } else {
-            systemAudio = .notDetermined
+            nextSystem = .notDetermined
         }
+        if systemAudio != nextSystem { systemAudio = nextSystem }
 
-        switch SFSpeechRecognizer.authorizationStatus() {
-        case .authorized:
-            speechRecognition = .authorized
-        case .notDetermined:
-            speechRecognition = .notDetermined
-        case .denied, .restricted:
-            speechRecognition = .denied
-        @unknown default:
-            speechRecognition = .denied
+        let nextSpeech: PermissionState = switch SFSpeechRecognizer.authorizationStatus() {
+        case .authorized: .authorized
+        case .notDetermined: .notDetermined
+        default: .denied
         }
+        if speechRecognition != nextSpeech { speechRecognition = nextSpeech }
     }
 
     func hasRequiredPermissions(for preferences: Preferences) -> Bool {
@@ -196,6 +190,6 @@ final class PermissionCenter {
         try checkAudio(AudioHardwareCreateAggregateDevice(settings as CFDictionary, &device), "Could not create the system audio capture device")
         try checkAudio(AudioDeviceCreateIOProcIDWithBlock(&callback, device, nil) { _, _, _, _, _ in }, "Could not attach the system audio callback")
         try checkAudio(AudioDeviceStart(device, callback), "Could not request system audio recording access")
-        try? await Task.sleep(for: .milliseconds(400))
+        try await Task.sleep(for: .milliseconds(400))
     }
 }

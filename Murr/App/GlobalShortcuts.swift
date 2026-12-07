@@ -25,15 +25,15 @@ final class GlobalShortcuts {
     }
 
     func register(_ preferences: Preferences) -> Set<ShortcutAction> {
-        for reference in registrations { UnregisterEventHotKey(reference) }
-        registrations.removeAll()
+        unregisterAll()
+        guard handler != nil else { return Set(ShortcutAction.allCases) }
         var failures = Set<ShortcutAction>()
         for action in ShortcutAction.allCases {
             let key = preferences.hotKey(action)
             var reference: EventHotKeyRef?
             let id = EventHotKeyID(signature: 0x4D555252, id: UInt32(action.rawValue))
             let status = RegisterEventHotKey(key.code, key.modifiers, id, GetApplicationEventTarget(), 0, &reference)
-            if status == noErr, handler != nil, let reference {
+            if status == noErr, let reference {
                 registrations.append(reference)
             } else {
                 if let reference { UnregisterEventHotKey(reference) }
@@ -44,9 +44,15 @@ final class GlobalShortcuts {
     }
 
     func invalidate() {
-        for reference in registrations { UnregisterEventHotKey(reference) }
-        registrations.removeAll()
+        unregisterAll()
         if let handler { RemoveEventHandler(handler) }
         handler = nil
     }
+
+    private func unregisterAll() {
+        for reference in registrations { UnregisterEventHotKey(reference) }
+        registrations.removeAll()
+    }
+
+    isolated deinit { invalidate() }
 }

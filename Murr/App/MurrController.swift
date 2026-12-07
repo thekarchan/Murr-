@@ -1,6 +1,4 @@
-import AppKit
 import AVFoundation
-import SwiftUI
 import OSLog
 
 @MainActor @Observable
@@ -20,9 +18,12 @@ final class MurrController {
         let source: CaptureSource
     }
 
+    private static let preferencesEncoder = JSONEncoder()
+
     var preferences: Preferences {
         didSet {
-            if let data = try? JSONEncoder().encode(preferences) {
+            guard oldValue != preferences else { return }
+            if let data = try? Self.preferencesEncoder.encode(preferences) {
                 UserDefaults.standard.set(data, forKey: "preferences")
             }
             onPreferencesChange?(oldValue, preferences)
@@ -61,6 +62,7 @@ final class MurrController {
     @ObservationIgnored private var candidateLanguage: String?
     @ObservationIgnored private var pendingFailure: String?
     @ObservationIgnored private var suspendedForSleep = false
+    @ObservationIgnored private var shuttingDown = false
     @ObservationIgnored private var pressureMonitor: (any DispatchSourceMemoryPressure)?
     @ObservationIgnored private lazy var translator = LiveTranslation(
         store: archive,
@@ -181,12 +183,12 @@ final class MurrController {
     }
 
     func systemDidWake() {
-        guard suspendedForSleep else { return }
+        guard suspendedForSleep, !shuttingDown else { return }
         suspendedForSleep = false
         let pending = operation
         operation = Task {
             await pending?.value
-            guard active == nil else { return }
+            guard !shuttingDown, active == nil, !phase.busy else { return }
             setPhase(.starting)
             await start(openOverlay: false)
             if phase.isListening { live.show("Audio resumed") }
@@ -194,6 +196,7 @@ final class MurrController {
     }
 
     func shutdown() async {
+        shuttingDown = true
         await operation?.value
         await stop()
     }
@@ -345,7 +348,7 @@ final class MurrController {
                 setPhase(.starting)
                 operation = Task { await switchSource(from: active, refreshing: track) }
             }
-        case .failure(let message) where isCurrent || active == nil: fail(message)
+        case .failure(let message) where isCurrent: fail(message)
         default: break
         }
     }

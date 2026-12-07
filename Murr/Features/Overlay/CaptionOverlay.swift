@@ -615,8 +615,10 @@ private struct SmoothCaptionBlock: View {
 }
 
 struct CaptionReveal {
+    let text: String
     let tokens: [TokenReveal]
     let endTime: TimeInterval
+    let hasBlurTokens: Bool
 
     static func onEntry(text: String, time: TimeInterval?, handoff: String?, now: TimeInterval) -> Self? {
         guard let time, time + CaptionMotion.tokenFadeDuration + CaptionMotion.maxStaggerSpread > now else { return nil }
@@ -628,6 +630,7 @@ struct CaptionReveal {
     }
 
     init(text: String, previous: [TokenReveal], startTime: TimeInterval) {
+        self.text = text
         let next = CaptionTokenizer.tokenize(text)
         let difference = next.difference(from: previous.map(\.text))
         var insertionOffsets = Set<Int>()
@@ -643,11 +646,13 @@ struct CaptionReveal {
 
         var previousIndex = 0
         var step = 0
+        var blurEligible = false
         tokens = next.enumerated().map { index, token in
             if insertionOffsets.contains(index) {
                 guard !token.allSatisfy(\.isWhitespace) else { return TokenReveal(text: token) }
                 let start = startTime + Double(step) * stagger
                 step += 1
+                blurEligible = true
                 return TokenReveal(text: token, startTime: start, startAlpha: 0)
             }
             while removalOffsets.contains(previousIndex) {
@@ -655,26 +660,55 @@ struct CaptionReveal {
             }
             let existing = previous[previousIndex]
             previousIndex += 1
+            if existing.startTime != nil && existing.startAlpha == 0 { blurEligible = true }
             return existing
         }
+        hasBlurTokens = blurEligible
         endTime = tokens.compactMap(\.endTime).max() ?? startTime
     }
 
     func layers(at now: TimeInterval, color: Color, opacity: Double) -> (sharp: AttributedString, soft: AttributedString?) {
+        if now >= endTime {
+            var settled = AttributedString(text)
+            settled.foregroundColor = color.opacity(opacity)
+            return (settled, nil)
+        }
+
         var sharp = AttributedString()
-        var soft = AttributedString()
+        var soft = hasBlurTokens ? AttributedString() : nil
         var showsBlur = false
+        var settledRun = ""
+
+        func flushSettled() {
+            guard !settledRun.isEmpty else { return }
+            var segment = AttributedString(settledRun)
+            segment.foregroundColor = color.opacity(opacity)
+            sharp.append(segment)
+            if soft != nil {
+                segment.foregroundColor = color.opacity(0)
+                soft?.append(segment)
+            }
+            settledRun.removeAll(keepingCapacity: true)
+        }
 
         // Both layers use the same text so glyph positions and line breaks match.
         for token in tokens {
             let (sharpAlpha, softAlpha) = token.layerOpacities(at: now)
+            if sharpAlpha == 1 && softAlpha == 0 {
+                settledRun.append(token.text)
+                continue
+            }
+            flushSettled()
             var segment = AttributedString(token.text)
             segment.foregroundColor = color.opacity(opacity * sharpAlpha)
             sharp.append(segment)
-            segment.foregroundColor = color.opacity(opacity * softAlpha)
-            soft.append(segment)
-            showsBlur = showsBlur || softAlpha > 0
+            if soft != nil {
+                segment.foregroundColor = color.opacity(opacity * softAlpha)
+                soft?.append(segment)
+                showsBlur = showsBlur || softAlpha > 0
+            }
         }
+        flushSettled()
         return (sharp, showsBlur ? soft : nil)
     }
 }

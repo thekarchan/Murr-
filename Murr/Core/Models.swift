@@ -196,54 +196,117 @@ struct MurrError: LocalizedError, Sendable {
 }
 
 enum CaptionFormatting {
-    private static let preservedSymbols: Set<Character> = ["'", "’", "-"]
-    private static let numericJoiners: Set<Character> = [".", ":"]
-
     static func clean(_ raw: String) -> String {
         guard !raw.isEmpty else { return "" }
-        let strippedTags = raw.replacingOccurrences(
-            of: #"<\|[^>]*\|>|\[[^\]]*\]|[♪🎵🎶]+"#,
-            with: " ",
-            options: .regularExpression
-        )
-        let chars = Array(strippedTags)
         var out = String()
-        out.reserveCapacity(chars.count)
+        out.reserveCapacity(raw.utf8.count)
+        var pendingSpace = false
+        var prevChar: Character? = nil
 
-        for index in chars.indices {
-            let ch = chars[index]
-            if ch.isLetter || ch.isNumber || ch.isCurrencySymbol || ch == "%"
-                || ch.unicodeScalars.allSatisfy({ $0.properties.isIdeographic }) {
-                out.append(ch)
-                continue
-            }
-            if ch.isWhitespace {
-                out.append(" ")
-                continue
-            }
-            let prev = index > 0 ? chars[index - 1] : nil
-            let next = index + 1 < chars.count ? chars[index + 1] : nil
-
-            if numericJoiners.contains(ch),
-               let prev, let next, prev.isNumber, next.isNumber {
-                out.append(ch)
-                continue
-            }
-            if preservedSymbols.contains(ch),
-               let prev, let next,
-               (prev.isLetter || prev.isNumber),
-               (next.isLetter || next.isNumber) {
-                out.append(ch)
-                continue
-            }
-            // Replace sentence/clause punctuation (。！……？，,.!? etc.) with a space
-            out.append(" ")
+        @inline(__always)
+        func emitSpace() {
+            if !out.isEmpty { pendingSpace = true }
+            prevChar = nil
         }
 
-        // Collapse repeated spaces and remove spaces inserted between adjacent CJK/whitespace runs cleanly
+        @inline(__always)
+        func isPreservedWordChar(_ ch: Character) -> Bool {
+            ch.isLetter || ch.isNumber || ch.isCurrencySymbol || ch == "%"
+                || ch.unicodeScalars.allSatisfy({ $0.properties.isIdeographic })
+        }
+
+        var index = raw.startIndex
+        let end = raw.endIndex
+        while index < end {
+            let ch = raw[index]
+            let nextIndex = raw.index(after: index)
+
+            // Skip <|...|> tags
+            if ch == "<", nextIndex < end, raw[nextIndex] == "|" {
+                var scan = raw.index(after: nextIndex)
+                var closed: String.Index? = nil
+                while scan < end {
+                    if raw[scan] == ">" { break }
+                    if raw[scan] == "|" {
+                        let afterBar = raw.index(after: scan)
+                        if afterBar < end, raw[afterBar] == ">" {
+                            closed = raw.index(after: afterBar)
+                            break
+                        }
+                    }
+                    scan = raw.index(after: scan)
+                }
+                if let closed {
+                    emitSpace()
+                    index = closed
+                    continue
+                }
+            }
+
+            // Skip [...] tags
+            if ch == "[" {
+                var scan = nextIndex
+                var closed: String.Index? = nil
+                while scan < end {
+                    if raw[scan] == "]" {
+                        closed = raw.index(after: scan)
+                        break
+                    }
+                    scan = raw.index(after: scan)
+                }
+                if let closed {
+                    emitSpace()
+                    index = closed
+                    continue
+                }
+            }
+
+            // Skip music symbols
+            if ch == "♪" || ch == "🎵" || ch == "🎶" {
+                emitSpace()
+                index = nextIndex
+                continue
+            }
+
+            if isPreservedWordChar(ch) {
+                if pendingSpace { out.append(" "); pendingSpace = false }
+                out.append(ch)
+                prevChar = ch
+                index = nextIndex
+                continue
+            }
+
+            if ch.isWhitespace {
+                emitSpace()
+                index = nextIndex
+                continue
+            }
+
+            let nextChar: Character? = nextIndex < end ? raw[nextIndex] : nil
+            if (ch == "." || ch == ":"),
+               let prev = prevChar, let next = nextChar,
+               prev.isNumber, next.isNumber {
+                if pendingSpace { out.append(" "); pendingSpace = false }
+                out.append(ch)
+                prevChar = ch
+                index = nextIndex
+                continue
+            }
+            if (ch == "'" || ch == "’" || ch == "-"),
+               let prev = prevChar, let next = nextChar,
+               (prev.isLetter || prev.isNumber),
+               (next.isLetter || next.isNumber) {
+                if pendingSpace { out.append(" "); pendingSpace = false }
+                out.append(ch)
+                prevChar = ch
+                index = nextIndex
+                continue
+            }
+
+            emitSpace()
+            index = nextIndex
+        }
         return out
-            .split(whereSeparator: \.isWhitespace)
-            .joined(separator: " ")
     }
 
     static func visualLength(_ text: String) -> Int {

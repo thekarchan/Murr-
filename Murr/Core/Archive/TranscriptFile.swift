@@ -6,10 +6,19 @@ enum TranscriptFile {
         let text: String
         switch format {
         case .json:
+            let sanitized = ArchivedTranscript(
+                session: transcript.session,
+                captions: captions.map { caption in
+                    var copy = caption
+                    copy.start = copy.start.isFinite ? max(0, copy.start) : 0
+                    copy.end = copy.end.isFinite ? max(copy.start, copy.end) : copy.start
+                    return copy
+                }
+            )
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             encoder.dateEncodingStrategy = .iso8601
-            return try encoder.encode(transcript)
+            return try encoder.encode(sanitized)
         case .txt:
             text = captions.map { "\(timestamp($0.start))\n\(captionText($0))" }.joined(separator: "\n\n")
         case .md:
@@ -17,13 +26,16 @@ enum TranscriptFile {
                 "**\(timestamp($0.start))**\n\n\(captionText($0))"
             }.joined(separator: "\n\n")
         case .srt:
-            text = captions.enumerated().map { index, caption in
-                "\(index + 1)\n\(timestamp(caption.start, separator: ",")) --> \(timestamp(caption.end, separator: ","))\n\(captionText(caption))"
+            text = captions.isEmpty ? "" : captions.enumerated().map { index, caption in
+                let end = max(caption.start, caption.end)
+                return "\(index + 1)\n\(timestamp(caption.start, separator: ",")) --> \(timestamp(end, separator: ","))\n\(cueText(caption))"
             }.joined(separator: "\n\n") + "\n"
         case .vtt:
-            text = "WEBVTT\n\n" + captions.map {
-                "\(timestamp($0.start)) --> \(timestamp($0.end))\n\(captionText($0))"
-            }.joined(separator: "\n\n") + "\n"
+            let body = captions.map {
+                let end = max($0.start, $0.end)
+                return "\(timestamp($0.start)) --> \(timestamp(end))\n\(cueText($0))"
+            }.joined(separator: "\n\n")
+            text = body.isEmpty ? "WEBVTT\n" : "WEBVTT\n\n\(body)\n"
         }
         return Data(text.utf8)
     }
@@ -36,5 +48,12 @@ enum TranscriptFile {
 
     private static func captionText(_ caption: Caption) -> String {
         [caption.original, caption.translation].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
+    private static func cueText(_ caption: Caption) -> String {
+        captionText(caption)
+            .replacingOccurrences(of: "-->", with: "->")
+            .split(whereSeparator: \.isNewline)
+            .joined(separator: "\n")
     }
 }

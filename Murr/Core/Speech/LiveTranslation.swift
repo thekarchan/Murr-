@@ -30,6 +30,41 @@ private struct TranslationCacheKey: Hashable, Sendable {
     let text: String
 }
 
+@available(macOS 26.0, *)
+private struct TranslationSessionPool {
+    let availability = LanguageAvailability()
+    var availabilityCache: [String: LanguageAvailability.Status] = [:]
+    var sessions: [String: TranslationSession] = [:]
+    var warned: Set<String> = []
+
+    mutating func resolve(sourceKey: String, target: String) async throws -> TranslationSession {
+        let pairKey = "\(sourceKey)|\(target)"
+        if let existing = sessions[pairKey] { return existing }
+
+        let source = Locale.Language(identifier: sourceKey)
+        let targetLang = Locale.Language(identifier: target)
+        let status: LanguageAvailability.Status
+        if let cached = availabilityCache[pairKey] {
+            status = cached
+        } else {
+            let fetched = await availability.status(from: source, to: targetLang)
+            if fetched == .installed { availabilityCache[pairKey] = fetched }
+            status = fetched
+        }
+
+        switch status {
+        case .installed:
+            let session = TranslationSession(installedSource: source, target: targetLang)
+            sessions[pairKey] = session
+            return session
+        case .supported:
+            throw MurrError("Download this translation pair in Models.")
+        default:
+            throw MurrError("Apple Translation does not support this language pair.")
+        }
+    }
+}
+
 actor LiveTranslation {
     private struct Worker {
         let id: UUID
@@ -84,8 +119,9 @@ actor LiveTranslation {
         if targetChanged || enabledChanged {
             pendingDraft = nil
             draftGeneration &+= 1
-            if targetChanged, let id = worker?.id {
-                cancel(id)
+            if targetChanged {
+                pendingFinals.removeAll()
+                if let id = worker?.id { cancel(id) }
             }
         }
 
@@ -94,24 +130,12 @@ actor LiveTranslation {
         worker?.wake.yield(())
     }
 
-    func cachedTranslation(
-        for rawText: String,
-        cleanedText: String,
-        sourceLanguage: String
-    ) -> (text: String, target: String)? {
-        guard options.enabled, let sourceKey = Self.canonicalSource(sourceLanguage, target: options.target) else {
+    func cachedTranslation(for rawText: String, cleanedText: String, sourceLanguage: String) -> (text: String, target: String)? {
+        guard options.enabled, let sourceKey = Self.canonicalSource(sourceLanguage, target: options.target) else { return nil }
+        guard let hit = lookupCache(sourceKey: sourceKey, target: options.target, rawText: rawText, cleanedText: cleanedText) else {
             return nil
         }
-        let trimmedRaw = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedRaw.isEmpty,
-           let hit = recentCache[TranslationCacheKey(sourceKey: sourceKey, target: options.target, text: trimmedRaw)] {
-            return (hit, options.target)
-        }
-        if !cleanedText.isEmpty,
-           let hit = recentCache[TranslationCacheKey(sourceKey: sourceKey, target: options.target, text: cleanedText)] {
-            return (hit, options.target)
-        }
-        return nil
+        return (hit, options.target)
     }
 
     func clearDraft() {
@@ -119,35 +143,28 @@ actor LiveTranslation {
         draftGeneration &+= 1
     }
 
-    func submitDraft(
-        rawText: String,
-        cleanedText: String,
-        sourceLanguage: String,
-        session: UUID,
-        mergesWithLast: Bool
-    ) async {
-        guard options.enabled,
-              !cleanedText.isEmpty,
-              let sourceKey = Self.canonicalSource(sourceLanguage, target: options.target) else {
-            return
-        }
+    func submitDraft(rawText: String, cleanedText: String, sourceLanguage: String, session: UUID, mergesWithLast: Bool) async {
+        guard options.enabled, !cleanedText.isEmpty,
+              let sourceKey = Self.canonicalSource(sourceLanguage, target: options.target) else { return }
 
+        let target = options.target
         let trimmedRaw = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let hit = recentCache[TranslationCacheKey(sourceKey: sourceKey, target: options.target, text: trimmedRaw)]
-            ?? recentCache[TranslationCacheKey(sourceKey: sourceKey, target: options.target, text: cleanedText)] {
+        draftGeneration &+= 1
+        let generation = draftGeneration
+        if let hit = lookupCache(sourceKey: sourceKey, target: target, rawText: trimmedRaw, cleanedText: cleanedText) {
+            pendingDraft = nil
             await draftEvent(session, hit, mergesWithLast)
             return
         }
 
-        draftGeneration &+= 1
         pendingDraft = DraftTranslationJob(
             session: session,
             rawText: trimmedRaw.isEmpty ? cleanedText : trimmedRaw,
             cleanedText: cleanedText,
             sourceKey: sourceKey,
-            target: options.target,
+            target: target,
             mergesWithLast: mergesWithLast,
-            generation: draftGeneration
+            generation: generation
         )
         ensureWorker()
         worker?.wake.yield(())
@@ -155,26 +172,18 @@ actor LiveTranslation {
 
     func submit(_ caption: Caption, cleanedOriginal: String? = nil) async {
         guard options.enabled,
-              let sourceKey = Self.canonicalSource(caption.sourceLanguage, target: options.target) else {
-            return
-        }
+              let sourceKey = Self.canonicalSource(caption.sourceLanguage, target: options.target) else { return }
         let storedOriginal = cleanedOriginal ?? CaptionFormatting.clean(caption.original)
         guard !storedOriginal.isEmpty else { return }
 
-        let trimmedRaw = caption.original.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let hit = recentCache[TranslationCacheKey(sourceKey: sourceKey, target: options.target, text: trimmedRaw)]
-            ?? recentCache[TranslationCacheKey(sourceKey: sourceKey, target: options.target, text: storedOriginal)] {
-            await event(caption.id, hit, options.target)
-            try? await store.setTranslation(hit, target: options.target, for: caption.id, original: storedOriginal)
+        let target = options.target
+        if let hit = lookupCache(sourceKey: sourceKey, target: target, rawText: caption.original, cleanedText: storedOriginal) {
+            await event(caption.id, hit, target)
+            try? await store.setTranslation(hit, target: target, for: caption.id, original: storedOriginal)
             return
         }
 
-        let job = FinalTranslationJob(
-            caption: caption,
-            storedOriginal: storedOriginal,
-            sourceKey: sourceKey,
-            options: options
-        )
+        let job = FinalTranslationJob(caption: caption, storedOriginal: storedOriginal, sourceKey: sourceKey, options: options)
         if let existingIndex = pendingFinals.firstIndex(where: { $0.caption.id == caption.id }) {
             pendingFinals[existingIndex] = job
         } else if pendingFinals.count >= 24 {
@@ -202,9 +211,7 @@ actor LiveTranslation {
         }
         await worker.task.value
         deadline.cancel()
-        if self.worker?.id == worker.id {
-            self.worker = nil
-        }
+        if self.worker?.id == worker.id { self.worker = nil }
     }
 
     private func ensureWorker() {
@@ -230,15 +237,22 @@ actor LiveTranslation {
         let sourceBase = LanguageChoice.base(trimmed)
         let targetBase = LanguageChoice.base(target)
         guard sourceBase != targetBase else { return nil }
-
         let lower = trimmed.lowercased()
-        if lower.hasPrefix("zh-tw") || lower.hasPrefix("zh-hk") || lower.contains("hant") {
-            return "zh-TW"
+        if lower.hasPrefix("zh-tw") || lower.hasPrefix("zh-hk") || lower.contains("hant") { return "zh-TW" }
+        return sourceBase == "yue" ? "yue-HK" : sourceBase
+    }
+
+    private func lookupCache(sourceKey: String, target: String, rawText: String, cleanedText: String) -> String? {
+        let trimmedRaw = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedRaw.isEmpty,
+           let hit = recentCache[TranslationCacheKey(sourceKey: sourceKey, target: target, text: trimmedRaw)] {
+            return hit
         }
-        if sourceBase == "yue" {
-            return "yue-HK"
+        if !cleanedText.isEmpty,
+           let hit = recentCache[TranslationCacheKey(sourceKey: sourceKey, target: target, text: cleanedText)] {
+            return hit
         }
-        return sourceBase
+        return nil
     }
 
     private func storeCache(sourceKey: String, target: String, rawText: String, cleanedText: String, translated: String) {
@@ -247,8 +261,7 @@ actor LiveTranslation {
             if recentCache[key] == nil {
                 recentCacheOrder.append(key)
                 if recentCacheOrder.count > 96 {
-                    let evicted = recentCacheOrder.removeFirst()
-                    recentCache.removeValue(forKey: evicted)
+                    recentCache.removeValue(forKey: recentCacheOrder.removeFirst())
                 }
             }
             recentCache[key] = translated
@@ -286,112 +299,35 @@ actor LiveTranslation {
 
     @available(macOS 26.0, *)
     private func runLoop(_ wake: AsyncStream<Void>, worker id: UUID) async {
-        let availability = LanguageAvailability()
-        var availabilityCache: [String: LanguageAvailability.Status] = [:]
-        var sessions: [String: TranslationSession] = [:]
-        var warned: Set<String> = []
+        var pool = TranslationSessionPool()
 
         for await _ in wake {
             while !Task.isCancelled, self.worker?.id == id {
                 if !pendingFinals.isEmpty {
-                    let batch = takeNextFinalBatch()
-                    await translateFinalBatch(
-                        batch,
-                        worker: id,
-                        availability: availability,
-                        availabilityCache: &availabilityCache,
-                        sessions: &sessions,
-                        warned: &warned
-                    )
+                    await translateFinalBatch(takeNextFinalBatch(), worker: id, pool: &pool)
                     continue
                 }
-
                 if let draft = pendingDraft {
                     pendingDraft = nil
-                    await translateDraftJob(
-                        draft,
-                        worker: id,
-                        availability: availability,
-                        availabilityCache: &availabilityCache,
-                        sessions: &sessions
-                    )
+                    await translateDraftJob(draft, worker: id, pool: &pool)
                     continue
                 }
-
                 if prewarmNeeded {
                     prewarmNeeded = false
-                    await prewarmSessions(
-                        for: options,
-                        availability: availability,
-                        availabilityCache: &availabilityCache,
-                        sessions: &sessions
-                    )
+                    await prewarmSessions(for: options, pool: &pool)
                     continue
                 }
-
                 break
             }
         }
 
-        // Drain any finals remaining when finish() closes the stream
-        while !Task.isCancelled, !pendingFinals.isEmpty {
-            let batch = takeNextFinalBatch()
-            await translateFinalBatch(
-                batch,
-                worker: id,
-                availability: availability,
-                availabilityCache: &availabilityCache,
-                sessions: &sessions,
-                warned: &warned
-            )
+        while !Task.isCancelled, self.worker?.id == id, !pendingFinals.isEmpty {
+            await translateFinalBatch(takeNextFinalBatch(), worker: id, pool: &pool)
         }
     }
 
     @available(macOS 26.0, *)
-    private func resolveSession(
-        sourceKey: String,
-        target: String,
-        availability: LanguageAvailability,
-        availabilityCache: inout [String: LanguageAvailability.Status],
-        sessions: inout [String: TranslationSession]
-    ) async throws -> TranslationSession {
-        let pairKey = "\(sourceKey)|\(target)"
-        if let existing = sessions[pairKey] {
-            return existing
-        }
-
-        let source = Locale.Language(identifier: sourceKey)
-        let targetLang = Locale.Language(identifier: target)
-        let status: LanguageAvailability.Status
-        if let cachedStatus = availabilityCache[pairKey] {
-            status = cachedStatus
-        } else {
-            let fetched = await availability.status(from: source, to: targetLang)
-            if fetched == .installed {
-                availabilityCache[pairKey] = fetched
-            }
-            status = fetched
-        }
-
-        switch status {
-        case .installed:
-            let session = TranslationSession(installedSource: source, target: targetLang)
-            sessions[pairKey] = session
-            return session
-        case .supported:
-            throw MurrError("Download this translation pair in Models.")
-        default:
-            throw MurrError("Apple Translation does not support this language pair.")
-        }
-    }
-
-    @available(macOS 26.0, *)
-    private func prewarmSessions(
-        for current: TranslationOptions,
-        availability: LanguageAvailability,
-        availabilityCache: inout [String: LanguageAvailability.Status],
-        sessions: inout [String: TranslationSession]
-    ) async {
+    private func prewarmSessions(for current: TranslationOptions, pool: inout TranslationSessionPool) async {
         let candidates: [String]
         if current.source != "auto", let explicit = Self.canonicalSource(current.source, target: current.target) {
             candidates = [explicit]
@@ -399,19 +335,11 @@ actor LiveTranslation {
             let targetBase = LanguageChoice.base(current.target)
             candidates = ["en", "zh", "ja"].filter { $0 != targetBase }
         }
-
         for candidate in candidates {
             guard !Task.isCancelled, pendingFinals.isEmpty, pendingDraft == nil else { return }
-            let pairKey = "\(candidate)|\(current.target)"
-            if sessions[pairKey] != nil { break }
+            if pool.sessions["\(candidate)|\(current.target)"] != nil { break }
             do {
-                let session = try await resolveSession(
-                    sourceKey: candidate,
-                    target: current.target,
-                    availability: availability,
-                    availabilityCache: &availabilityCache,
-                    sessions: &sessions
-                )
+                let session = try await pool.resolve(sourceKey: candidate, target: current.target)
                 try await session.prepareTranslation()
                 break
             } catch {
@@ -421,155 +349,86 @@ actor LiveTranslation {
     }
 
     @available(macOS 26.0, *)
-    private func translateDraftJob(
-        _ draft: DraftTranslationJob,
-        worker id: UUID,
-        availability: LanguageAvailability,
-        availabilityCache: inout [String: LanguageAvailability.Status],
-        sessions: inout [String: TranslationSession]
-    ) async {
-        if let cached = recentCache[TranslationCacheKey(sourceKey: draft.sourceKey, target: draft.target, text: draft.rawText)]
-            ?? recentCache[TranslationCacheKey(sourceKey: draft.sourceKey, target: draft.target, text: draft.cleanedText)] {
+    private func translateDraftJob(_ draft: DraftTranslationJob, worker id: UUID, pool: inout TranslationSessionPool) async {
+        if let cached = lookupCache(sourceKey: draft.sourceKey, target: draft.target, rawText: draft.rawText, cleanedText: draft.cleanedText) {
             if draft.generation == draftGeneration {
                 await draftEvent(draft.session, cached, draft.mergesWithLast)
             }
             return
         }
-
         do {
             try Task.checkCancellation()
-            let session = try await resolveSession(
-                sourceKey: draft.sourceKey,
-                target: draft.target,
-                availability: availability,
-                availabilityCache: &availabilityCache,
-                sessions: &sessions
-            )
+            let session = try await pool.resolve(sourceKey: draft.sourceKey, target: draft.target)
             try Task.checkCancellation()
             cancelInference = { session.cancel() }
-            defer {
-                if self.worker?.id == id { cancelInference = nil }
-            }
-            let rawTranslated = try await session.translate(draft.rawText).targetText
-            let cleanedTranslated = CaptionFormatting.clean(rawTranslated)
+            defer { if self.worker?.id == id { cancelInference = nil } }
+            let cleanedTranslated = CaptionFormatting.clean(try await session.translate(draft.rawText).targetText)
             guard !cleanedTranslated.isEmpty else { return }
-
-            storeCache(
-                sourceKey: draft.sourceKey,
-                target: draft.target,
-                rawText: draft.rawText,
-                cleanedText: draft.cleanedText,
-                translated: cleanedTranslated
-            )
+            storeCache(sourceKey: draft.sourceKey, target: draft.target, rawText: draft.rawText,
+                       cleanedText: draft.cleanedText, translated: cleanedTranslated)
             if !Task.isCancelled, draft.generation == draftGeneration {
                 await draftEvent(draft.session, cleanedTranslated, draft.mergesWithLast)
             }
         } catch {
-            // Silently ignore transient draft errors (e.g. unsupported short noise language);
-            // final captions handle user-facing error notices cleanly.
+            // Silently ignore transient draft errors; final captions handle user-facing error notices.
         }
     }
 
     @available(macOS 26.0, *)
-    private func translateFinalBatch(
-        _ batch: [FinalTranslationJob],
-        worker id: UUID,
-        availability: LanguageAvailability,
-        availabilityCache: inout [String: LanguageAvailability.Status],
-        sessions: inout [String: TranslationSession],
-        warned: inout Set<String>
-    ) async {
+    private func translateFinalBatch(_ batch: [FinalTranslationJob], worker id: UUID, pool: inout TranslationSessionPool) async {
         guard let first = batch.first else { return }
         let pairKey = "\(first.sourceKey)/\(first.options.target)"
-
         do {
             try Task.checkCancellation()
-            let session = try await resolveSession(
-                sourceKey: first.sourceKey,
-                target: first.options.target,
-                availability: availability,
-                availabilityCache: &availabilityCache,
-                sessions: &sessions
-            )
+            let session = try await pool.resolve(sourceKey: first.sourceKey, target: first.options.target)
             try Task.checkCancellation()
             cancelInference = { session.cancel() }
-            defer {
-                if self.worker?.id == id { cancelInference = nil }
-            }
+            defer { if self.worker?.id == id { cancelInference = nil } }
 
-            if batch.count == 1 {
-                let job = first
-                let trimmedRaw = job.caption.original.trimmingCharacters(in: .whitespacesAndNewlines)
-                let text: String
-                if let hit = recentCache[TranslationCacheKey(sourceKey: job.sourceKey, target: job.options.target, text: trimmedRaw)]
-                    ?? recentCache[TranslationCacheKey(sourceKey: job.sourceKey, target: job.options.target, text: job.storedOriginal)] {
-                    text = hit
+            var uncachedJobs: [FinalTranslationJob] = []
+            for job in batch {
+                if let hit = lookupCache(sourceKey: job.sourceKey, target: job.options.target,
+                                         rawText: job.caption.original, cleanedText: job.storedOriginal) {
+                    try Task.checkCancellation()
+                    await event(job.caption.id, hit, job.options.target)
+                    try? await store.setTranslation(hit, target: job.options.target, for: job.caption.id, original: job.storedOriginal)
                 } else {
-                    let rawTranslated = try await session.translate(job.caption.original).targetText
-                    text = CaptionFormatting.clean(rawTranslated)
-                    if !text.isEmpty {
-                        storeCache(
-                            sourceKey: job.sourceKey,
-                            target: job.options.target,
-                            rawText: trimmedRaw,
-                            cleanedText: job.storedOriginal,
-                            translated: text
-                        )
-                    }
+                    uncachedJobs.append(job)
                 }
-                guard !text.isEmpty else { return }
-                try Task.checkCancellation()
-                await event(job.caption.id, text, job.options.target)
-                try await store.setTranslation(text, target: job.options.target, for: job.caption.id, original: job.storedOriginal)
-                warned.remove(pairKey)
-            } else {
-                var uncachedJobs: [FinalTranslationJob] = []
-                var requests: [TranslationSession.Request] = []
-
-                for job in batch {
-                    let trimmedRaw = job.caption.original.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if let hit = recentCache[TranslationCacheKey(sourceKey: job.sourceKey, target: job.options.target, text: trimmedRaw)]
-                        ?? recentCache[TranslationCacheKey(sourceKey: job.sourceKey, target: job.options.target, text: job.storedOriginal)] {
-                        await event(job.caption.id, hit, job.options.target)
-                        try? await store.setTranslation(hit, target: job.options.target, for: job.caption.id, original: job.storedOriginal)
-                    } else {
-                        let idx = uncachedJobs.count
-                        uncachedJobs.append(job)
-                        requests.append(TranslationSession.Request(sourceText: job.caption.original, clientIdentifier: "\(idx)"))
-                    }
-                }
-
-                if !requests.isEmpty {
-                    let responses = try await session.translations(from: requests)
-                    for response in responses {
-                        guard let idStr = response.clientIdentifier,
-                              let idx = Int(idStr),
-                              uncachedJobs.indices.contains(idx) else { continue }
-                        let job = uncachedJobs[idx]
-                        let trimmedRaw = job.caption.original.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let text = CaptionFormatting.clean(response.targetText)
-                        guard !text.isEmpty else { continue }
-                        storeCache(
-                            sourceKey: job.sourceKey,
-                            target: job.options.target,
-                            rawText: trimmedRaw,
-                            cleanedText: job.storedOriginal,
-                            translated: text
-                        )
-                        try Task.checkCancellation()
-                        await event(job.caption.id, text, job.options.target)
-                        try await store.setTranslation(text, target: job.options.target, for: job.caption.id, original: job.storedOriginal)
-                    }
-                }
-                warned.remove(pairKey)
             }
+
+            if uncachedJobs.count == 1, let job = uncachedJobs.first {
+                let text = CaptionFormatting.clean(try await session.translate(job.caption.original).targetText)
+                try await deliver(text, for: job)
+            } else if !uncachedJobs.isEmpty {
+                let requests = uncachedJobs.enumerated().map {
+                    TranslationSession.Request(sourceText: $1.caption.original, clientIdentifier: "\($0)")
+                }
+                for response in try await session.translations(from: requests) {
+                    guard let idStr = response.clientIdentifier, let idx = Int(idStr), uncachedJobs.indices.contains(idx) else { continue }
+                    try await deliver(CaptionFormatting.clean(response.targetText), for: uncachedJobs[idx])
+                }
+            }
+            pool.warned.remove(pairKey)
         } catch is CancellationError {
             return
         } catch {
             guard !Task.isCancelled else { return }
-            if warned.insert(pairKey).inserted {
-                await notice(error.localizedDescription)
-            }
+            if pool.warned.insert(pairKey).inserted { await notice(error.localizedDescription) }
         }
     }
+
+    private func deliver(_ text: String, for job: FinalTranslationJob) async throws {
+        guard !text.isEmpty else { return }
+        let trimmedRaw = job.caption.original.trimmingCharacters(in: .whitespacesAndNewlines)
+        storeCache(sourceKey: job.sourceKey, target: job.options.target, rawText: trimmedRaw,
+                   cleanedText: job.storedOriginal, translated: text)
+        try Task.checkCancellation()
+        await event(job.caption.id, text, job.options.target)
+        try await store.setTranslation(text, target: job.options.target, for: job.caption.id, original: job.storedOriginal)
+    }
+
+    // Exposed for deterministic property testing of queue/cache/generation invariants.
+    func pendingFinalTargets() -> [String] { pendingFinals.map(\.options.target) }
+    func currentDraftGeneration() -> UInt64 { draftGeneration }
 }

@@ -66,12 +66,7 @@ final class LiveCaptions {
     func setVisible(_ visible: Bool) {
         self.visible = visible
         if visible {
-            originalTimings.removeAll(keepingCapacity: true)
-            translationTimings.removeAll(keepingCapacity: true)
-            draftTiming = nil
-            draftTranslationTiming = nil
-            draftHandoffs.removeAll(keepingCapacity: true)
-            translationDraftHandoffs.removeAll(keepingCapacity: true)
+            clearAnimationMetadata()
             captions = retained
             draft = currentDraft
             draftTranslation = currentDraftTranslation
@@ -83,27 +78,41 @@ final class LiveCaptions {
 
     func reset() {
         retained.removeAll(keepingCapacity: true)
-        currentDraft = ""
-        currentDraftTranslation = ""
-        currentDraftMerges = false
+        clearCurrentDraft()
         voiceActive = false
         playbackActive = false
         silentIdle = true
         userPeekExpanded = false
         holdExpandedWhileHovering = false
+        clearAnimationMetadata()
+        if visible {
+            captions = []
+            clearVisibleDraft()
+        }
+        onStateChange?()
+    }
+
+    private func clearAnimationMetadata() {
         originalTimings.removeAll(keepingCapacity: true)
         translationTimings.removeAll(keepingCapacity: true)
         draftTiming = nil
         draftTranslationTiming = nil
         draftHandoffs.removeAll(keepingCapacity: true)
         translationDraftHandoffs.removeAll(keepingCapacity: true)
-        if visible {
-            captions = []
-            draft = ""
-            draftTranslation = ""
-            draftMergesWithLast = false
-        }
-        onStateChange?()
+    }
+
+    private func clearCurrentDraft() {
+        currentDraft = ""
+        currentDraftTranslation = ""
+        currentDraftMerges = false
+    }
+
+    private func clearVisibleDraft() {
+        draftTiming = nil
+        draftTranslationTiming = nil
+        draft = ""
+        draftTranslation = ""
+        draftMergesWithLast = false
     }
 
     func append(_ new: Caption) {
@@ -116,9 +125,7 @@ final class LiveCaptions {
         }
         retained.append(inserted)
         if retained.count > 500 { retained.removeFirst(retained.count - 500) }
-        currentDraft = ""
-        currentDraftTranslation = ""
-        currentDraftMerges = false
+        clearCurrentDraft()
         silentIdle = false
         userPeekExpanded = false
         if visible {
@@ -134,11 +141,7 @@ final class LiveCaptions {
                 translationTimings[inserted.id] = CaptionTextTiming(at: now, entering: true)
             }
             trimAnimationMetadata()
-            draftTiming = nil
-            draftTranslationTiming = nil
-            draft = ""
-            draftTranslation = ""
-            draftMergesWithLast = false
+            clearVisibleDraft()
             captions = retained
         }
         onStateChange?()
@@ -163,13 +166,14 @@ final class LiveCaptions {
             }
             retained[index] = merged
         } else {
+            if merged.translation == nil, !previousDraftTranslation.isEmpty {
+                merged.translation = previousDraftTranslation
+            }
             retained.append(merged)
             if retained.count > 500 { retained.removeFirst(retained.count - 500) }
             previous = nil
         }
-        currentDraft = ""
-        currentDraftTranslation = ""
-        currentDraftMerges = false
+        clearCurrentDraft()
         silentIdle = false
         userPeekExpanded = false
         if visible {
@@ -191,11 +195,7 @@ final class LiveCaptions {
                 recordTranslationTiming(for: merged.id, previous: previous?.translation, current: merged.translation, now: now)
             }
             trimAnimationMetadata()
-            draftTiming = nil
-            draftTranslationTiming = nil
-            draft = ""
-            draftTranslation = ""
-            draftMergesWithLast = false
+            clearVisibleDraft()
             captions = retained
         }
         onStateChange?()
@@ -253,6 +253,7 @@ final class LiveCaptions {
             silentIdle = false
             userPeekExpanded = false
             voiceActive = true
+            playbackActive = true
         }
         if visible {
             if text.isEmpty {
@@ -343,6 +344,7 @@ final class LiveCaptions {
         toast = Task {
             do { try await Task.sleep(for: .seconds(2)) }
             catch { return }
+            guard !Task.isCancelled else { return }
             notice = nil
         }
     }

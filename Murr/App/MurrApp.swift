@@ -34,7 +34,17 @@ final class MurrAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     private lazy var overlay = OverlayWindow(controller: controller)
     private var statusItem: NSStatusItem?
     private var statusDot: NSView?
+    private var cachedTemplateIcon: NSImage?
+    private var cachedRecordingIcon: NSImage?
+    private var lastStatusVisual: StatusIconVisual?
     private var shortcuts: GlobalShortcuts?
+
+    private struct StatusIconVisual: Equatable {
+        let description: String
+        let hasErrorDot: Bool
+        let dimmed: Bool
+        let recording: Bool
+    }
     private var archiveWindow: NSWindow?
     private var settingsWindow: NSWindow?
     private var onboardingWindow: NSWindow?
@@ -82,7 +92,10 @@ final class MurrAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         }
         controller.onPreferencesChange = { [weak self] old, new in
             guard let self else { return }
-            self.overlay.apply()
+            if old.appearance != new.appearance || old.pinned != new.pinned
+                || old.captionMode != new.captionMode || old.translates != new.translates {
+                self.overlay.apply()
+            }
             if old.hideWhenPaused != new.hideWhenPaused {
                 if !new.hideWhenPaused {
                     self.userHidden = false
@@ -141,15 +154,7 @@ final class MurrAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
                 }
             }
         } else if !overlay.visible {
-            userHidden = false
-            if controller.preferences.hideWhenPaused {
-                if controller.live.hasCaptions, controller.phase.isListening {
-                    controller.live.expandFromPeek()
-                } else {
-                    manualShowOverride = true
-                }
-            }
-            syncOverlayVisibility()
+            revealOverlay()
         } else if !hasVisibleWindows {
             showSettings()
         }
@@ -238,40 +243,42 @@ final class MurrAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     }
 
     private func updateStatusIcon() {
-        let description: String
-        let dotColor: NSColor?
-        let dimmed: Bool
-        let recording: Bool
+        let visual: StatusIconVisual
         switch controller.phase {
-        case .idle: (description, dotColor, dimmed, recording) = ("Murr, recognition stopped", nil, false, false)
+        case .idle: visual = .init(description: "Murr, recognition stopped", hasErrorDot: false, dimmed: false, recording: false)
         case .listening:
-            if controller.isWorking {
-                (description, dotColor, dimmed, recording) = ("Murr, capturing audio", nil, false, true)
-            } else {
-                (description, dotColor, dimmed, recording) = ("Murr, standby — waiting for playback", nil, false, false)
-            }
-        case .starting: (description, dotColor, dimmed, recording) = ("Murr, starting recognition", nil, true, false)
-        case .stopping: (description, dotColor, dimmed, recording) = ("Murr, saving captions", nil, true, false)
-        case .failed: (description, dotColor, dimmed, recording) = ("Murr, recognition needs attention", .systemOrange, false, false)
+            visual = controller.isWorking
+                ? .init(description: "Murr, capturing audio", hasErrorDot: false, dimmed: false, recording: true)
+                : .init(description: "Murr, standby — waiting for playback", hasErrorDot: false, dimmed: false, recording: false)
+        case .starting: visual = .init(description: "Murr, starting recognition", hasErrorDot: false, dimmed: true, recording: false)
+        case .stopping: visual = .init(description: "Murr, saving captions", hasErrorDot: false, dimmed: true, recording: false)
+        case .failed: visual = .init(description: "Murr, recognition needs attention", hasErrorDot: true, dimmed: false, recording: false)
         }
-        guard let item = statusItem, let button = item.button else { return }
-        if recording, let image = recordingStatusImage() {
+        guard visual != lastStatusVisual, let item = statusItem, let button = item.button else { return }
+        lastStatusVisual = visual
+
+        if visual.recording, let image = recordingStatusImage() {
             item.length = NSStatusItem.variableLength
             button.image = image
         } else {
             item.length = NSStatusItem.squareLength
-            let image = NSImage(named: "MenuIcon")
-            image?.isTemplate = true
-            button.image = image
+            if cachedTemplateIcon == nil {
+                let image = NSImage(named: "MenuIcon")
+                image?.isTemplate = true
+                cachedTemplateIcon = image
+            }
+            button.image = cachedTemplateIcon
         }
-        button.alphaValue = dimmed ? 0.5 : 1
-        statusDot(in: button).layer?.backgroundColor = dotColor?.cgColor
-        statusDot(in: button).isHidden = dotColor == nil
-        button.toolTip = description
-        button.setAccessibilityLabel(description)
+        button.alphaValue = visual.dimmed ? 0.5 : 1
+        let dot = statusDot(in: button)
+        dot.layer?.backgroundColor = visual.hasErrorDot ? NSColor.systemOrange.cgColor : nil
+        dot.isHidden = !visual.hasErrorDot
+        button.toolTip = visual.description
+        button.setAccessibilityLabel(visual.description)
     }
 
     private func recordingStatusImage() -> NSImage? {
+        if let cachedRecordingIcon { return cachedRecordingIcon }
         guard let symbol = NSImage(named: "MenuIcon") else { return nil }
         let pillSize = NSSize(width: 26, height: 18)
         let image = NSImage(size: pillSize, flipped: false) { rect in
@@ -298,6 +305,7 @@ final class MurrAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
             return true
         }
         image.isTemplate = false
+        cachedRecordingIcon = image
         return image
     }
 
@@ -326,8 +334,8 @@ final class MurrAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         if let icon { item.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil) }
         if let shortcut, !controller.shortcutErrors.contains(shortcut) {
             let key = controller.preferences.hotKey(shortcut)
-            if key.keyName.count == 1 {
-                item.keyEquivalent = key.keyName.lowercased()
+            if let equivalent = key.menuKeyEquivalent {
+                item.keyEquivalent = equivalent
                 item.keyEquivalentModifierMask = key.modifierFlags
             }
         }
@@ -363,16 +371,20 @@ final class MurrAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
             manualShowOverride = false
             overlay.hide()
         } else {
-            userHidden = false
-            if controller.preferences.hideWhenPaused {
-                if controller.live.hasCaptions, controller.phase.isListening {
-                    controller.live.expandFromPeek()
-                } else {
-                    manualShowOverride = true
-                }
-            }
-            syncOverlayVisibility()
+            revealOverlay()
         }
+    }
+
+    private func revealOverlay() {
+        userHidden = false
+        if controller.preferences.hideWhenPaused {
+            if controller.live.hasCaptions, controller.phase.isListening {
+                controller.live.expandFromPeek()
+            } else {
+                manualShowOverride = true
+            }
+        }
+        syncOverlayVisibility()
     }
     @objc private func toggleTranslation() { controller.preferences.translates.toggle() }
     @objc private func quitApp() { NSApp.terminate(nil) }

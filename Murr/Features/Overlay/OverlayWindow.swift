@@ -623,9 +623,6 @@ private final class FloatingCaptionPanel: NSPanel {
                 if spaceNow != self.lastObservedSpace {
                     self.lastObservedSpace = spaceNow
                     self.updateCursorState()
-                } else {
-                    let point = self.convertPoint(fromScreen: NSEvent.mouseLocation)
-                    self.refreshCursor(at: point)
                 }
             }
         }
@@ -638,59 +635,34 @@ private final class FloatingCaptionPanel: NSPanel {
         spacePollTimer = nil
     }
 
-    func refreshCursor(at windowPoint: NSPoint) {
+    private func desiredCursor(at windowPoint: NSPoint) -> NSCursor? {
         if isCompactMode {
-            if dragStart != nil, compactDragMoved {
-                applyCustomCursor(.closedHand)
-            } else if showingCustomCursor {
-                restoreDefaultCursorRects()
-            }
-            return
+            return (dragStart != nil && compactDragMoved) ? .closedHand : nil
         }
-        if let drag = dragStart, drag.isSpaceDrag {
-            applyCustomCursor(.closedHand)
-            return
-        }
-        if let active = resizeStart {
-            applyCustomCursor(active.edge.bidirectionalCursor)
-            return
-        }
-        if isSpacePressed, NSRect(origin: .zero, size: frame.size).contains(windowPoint) {
-            applyCustomCursor(.openHand)
-            return
-        }
-        if let edge = ResizeEdge.detect(at: windowPoint, in: NSRect(origin: .zero, size: frame.size)) {
-            applyCustomCursor(edge.bidirectionalCursor)
+        if let drag = dragStart, drag.isSpaceDrag { return .closedHand }
+        if let active = resizeStart { return active.edge.bidirectionalCursor }
+        let bounds = NSRect(origin: .zero, size: frame.size)
+        if isSpacePressed, bounds.contains(windowPoint) { return .openHand }
+        return ResizeEdge.detect(at: windowPoint, in: bounds)?.bidirectionalCursor
+    }
+
+    func refreshCursor(at windowPoint: NSPoint) {
+        if let cursor = desiredCursor(at: windowPoint) {
+            applyCustomCursor(cursor)
         } else if showingCustomCursor {
             restoreDefaultCursorRects()
         }
     }
 
     func applyCustomCursorIfNeeded(at windowPoint: NSPoint) -> Bool {
-        if isCompactMode {
-            if dragStart != nil, compactDragMoved {
-                applyCustomCursor(.closedHand)
-                return true
-            }
-            return false
-        }
-        if let drag = dragStart, drag.isSpaceDrag {
-            applyCustomCursor(.closedHand)
-            return true
-        }
-        if let active = resizeStart {
-            applyCustomCursor(active.edge.bidirectionalCursor)
-            return true
-        }
-        if isSpacePressed, NSRect(origin: .zero, size: frame.size).contains(windowPoint) {
-            applyCustomCursor(.openHand)
-            return true
-        }
-        if let edge = ResizeEdge.detect(at: windowPoint, in: NSRect(origin: .zero, size: frame.size)) {
-            applyCustomCursor(edge.bidirectionalCursor)
-            return true
-        }
-        return false
+        guard let cursor = desiredCursor(at: windowPoint) else { return false }
+        applyCustomCursor(cursor)
+        return true
+    }
+
+    isolated deinit {
+        stopSpacePolling()
+        removeKeyMonitor()
     }
 
     func clearCustomCursorIfIdle() {

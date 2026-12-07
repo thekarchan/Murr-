@@ -6,6 +6,7 @@ struct ArchiveView: View {
 
     @State private var search = ""
     @State private var sessions: [ArchiveEntry] = []
+    @State private var groupedDays: [ArchiveDay] = []
     @State private var selected: UUID?
     @State private var captions: [Caption] = []
     @State private var rename: ArchiveEntry?
@@ -19,7 +20,7 @@ struct ArchiveView: View {
     var body: some View {
         NavigationSplitView {
             List(selection: $selected) {
-                ForEach(ArchiveDay.group(sessions)) { day in
+                ForEach(groupedDays) { day in
                     Section(day.date.formatted(date: .abbreviated, time: .omitted)) {
                         ForEach(day.sessions) { session in
                             VStack(alignment: .leading, spacing: 3) {
@@ -151,10 +152,12 @@ struct ArchiveView: View {
     @ViewBuilder private func sessionActions(_ session: ArchiveEntry) -> some View {
         Button("Rename…") { renameTitle = session.title; rename = session }
         Button("Copy Transcript") {
-            perform {
-                let value = try await load(session)
-                let text = value.captions.map { [$0.original, $0.translation].compactMap { $0 }.joined(separator: "\n") }.joined(separator: "\n\n")
-                copy(text)
+            Task {
+                do {
+                    let value = try await load(session)
+                    let text = value.captions.map { [$0.original, $0.translation].compactMap { $0 }.joined(separator: "\n") }.joined(separator: "\n\n")
+                    copy(text)
+                } catch { failure = error.localizedDescription }
             }
         }
         Menu("Export") {
@@ -173,12 +176,14 @@ struct ArchiveView: View {
             let items = try await controller.archive.sessions(matching: search)
             guard !Task.isCancelled else { return }
             sessions = items
+            groupedDays = ArchiveDay.group(items)
         } catch { failure = error.localizedDescription }
     }
 
     private func loadCaptions() async {
         do {
-            let message = try await selected.mapAsync { try await controller.archive.captions(in: $0) } ?? []
+            guard let selected else { captions = []; return }
+            let message = try await controller.archive.captions(in: selected)
             if !Task.isCancelled { captions = message }
         } catch { failure = error.localizedDescription }
     }
@@ -202,7 +207,11 @@ struct ArchiveView: View {
                     try TranscriptFile.encode(value, format: format)
                 }.value
                 let panel = NSSavePanel()
-                panel.nameFieldStringValue = entry.title.replacingOccurrences(of: "/", with: "-") + "." + format.rawValue
+                let sanitized = entry.title
+                    .replacingOccurrences(of: "/", with: "-")
+                    .replacingOccurrences(of: ":", with: "-")
+                    .drop(while: { $0 == "." })
+                panel.nameFieldStringValue = (sanitized.isEmpty ? "Transcript" : String(sanitized)) + "." + format.rawValue
                 panel.canCreateDirectories = true
                 if panel.runModal() == .OK, let url = panel.url {
                     try await Task.detached { try data.write(to: url, options: .atomic) }.value
@@ -240,18 +249,18 @@ private struct CaptionEditor: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Save") { save(caption); dismiss() }.keyboardShortcut(.defaultAction)
+                Button("Save") {
+                    var updated = caption
+                    updated.original = caption.original.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let trimmedTranslation = caption.translation?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    updated.translation = trimmedTranslation?.isEmpty == false ? trimmedTranslation : nil
+                    save(updated)
+                    dismiss()
+                }.keyboardShortcut(.defaultAction)
                     .disabled(caption.original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(20)
         .frame(width: 470)
-    }
-}
-
-private extension Optional {
-    @MainActor func mapAsync<T>(_ apply: (Wrapped) async throws -> T) async rethrows -> T? {
-        guard let value = self else { return nil }
-        return try await apply(value)
     }
 }
