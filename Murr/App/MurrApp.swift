@@ -22,7 +22,6 @@ struct MurrApp: App {
                     }
                     Divider()
                     Button("Archives…") { delegate.showArchive() }
-                    Button("Setup Guide…") { delegate.showOnboarding() }
                 }
             }
     }
@@ -231,7 +230,6 @@ final class MurrAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
 
         menu.addItem(.separator())
         add("Archives…", icon: "archivebox", selector: #selector(showArchive), to: menu)
-        add("Setup Guide…", icon: "checkmark.shield", selector: #selector(showOnboarding), to: menu)
         let settings = add("Settings…", icon: "gearshape", selector: #selector(showSettings), to: menu)
         settings.keyEquivalent = ","
         if !controller.shortcutErrors.isEmpty {
@@ -459,7 +457,7 @@ final class MurrAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         show(settingsWindow)
     }
 
-    @objc fileprivate func showOnboarding() {
+    @objc private func showOnboarding() {
         if onboardingWindow == nil {
             let root = OnboardingView(
                 controller: controller,
