@@ -6,9 +6,10 @@ enum MascotMorphPhase: Equatable, Sendable {
 
 struct CompactMascotView: View {
     let appearance: CaptionAppearance
-    let isListening: Bool
+    let processingAudio: Bool
     let voiceActive: Bool
     let hovering: Bool
+    let visible: Bool
     var morphPhase: MascotMorphPhase = .idle
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -18,7 +19,8 @@ struct CompactMascotView: View {
     @State private var lastHoverExpression = -1
     @State private var activeHoverExpression = 0
     @State private var hoverTrigger = 0
-    @State private var arriveBlinkTask: Task<Void, Never>?
+    @State private var sleeping = false
+    @State private var idleExpressions = MascotIdleExpressions()
 
     private static let hoverExpressionCount = 11
     private static let morphSpring: Animation = .spring(duration: 0.25, bounce: 0.14)
@@ -27,24 +29,15 @@ struct CompactMascotView: View {
     private static let blinkClose: Animation = .easeOut(duration: 0.07)
     private static let blinkOpen: Animation = .spring(duration: 0.12, bounce: 0.12)
 
-    private static let idleWeights: [(Int, Double)] = [
-        (0, 0.16), (1, 0.12), (2, 0.08), (3, 0.06), (4, 0.05), (5, 0.05),
-        (6, 0.05), (7, 0.04), (8, 0.05), (9, 0.04), (10, 0.05), (11, 0.03),
-        (12, 0.06), (13, 0.05), (14, 0.04), (15, 0.04), (16, 0.04), (17, 0.03)
-    ]
-    private static let totalIdleWeight = idleWeights.reduce(0) { $0 + $1.1 }
-
     var body: some View {
         let baseOpacity = max(0.92, appearance.originalOpacity)
-        let awake = isListening || hovering || morphPhase != .idle
+        let awake = !sleeping || processingAudio || hovering || morphPhase != .idle
         let eyeColor = appearance.originalColor.color.opacity(awake ? baseOpacity : baseOpacity * 0.68)
 
         BotVisorCanvas(pose: pose, eyeColor: eyeColor, glowEnabled: !reduceTransparency && awake)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onAppear { pose = initialPoseForCurrentState() }
-            .onDisappear { arriveBlinkTask?.cancel() }
-            .onChange(of: morphPhase) { oldPhase, newPhase in
-                arriveBlinkTask?.cancel()
+            .onChange(of: morphPhase) { _, newPhase in
                 guard !hovering else { return }
                 switch newPhase {
                 case .arrivingFromCaptions:
@@ -53,21 +46,14 @@ struct CompactMascotView: View {
                 case .expandingToCaptions:
                     applyPose(.wakeExpand, animation: Self.snappySpring)
                 case .idle:
-                    if oldPhase == .arrivingFromCaptions, !isListening, !reduceMotion {
-                        arriveBlinkTask = Task { @MainActor in
-                            await performBlink(double: false, restore: .pausedSleep)
-                        }
-                    } else {
-                        applyPose(targetRestPose(listening: isListening, voice: voiceActive), animation: Self.gentleSpring)
-                    }
+                    applyPose(restingPose, animation: Self.gentleSpring)
                 }
             }
             .onChange(of: voiceActive) { _, active in
-                guard isListening, !hovering, morphPhase == .idle else { return }
-                applyPose(targetRestPose(listening: true, voice: active), animation: Self.snappySpring)
+                guard processingAudio, !hovering, morphPhase == .idle else { return }
+                applyPose(active ? .listeningPerk : .neutral, animation: Self.snappySpring)
             }
             .onChange(of: hovering) { _, isHovering in
-                arriveBlinkTask?.cancel()
                 if isHovering {
                     let next = pickNextHoverExpression()
                     lastHoverExpression = next
@@ -75,43 +61,20 @@ struct CompactMascotView: View {
                     hoverTrigger &+= 1
                     applyPose(initialHoverPose(for: next), animation: Self.snappySpring)
                 } else if morphPhase == .idle {
-                    applyPose(targetRestPose(listening: isListening, voice: voiceActive), animation: Self.morphSpring)
+                    applyPose(restingPose, animation: Self.morphSpring)
                 }
             }
-            .onChange(of: isListening) { _, listening in
-                arriveBlinkTask?.cancel()
+            .onChange(of: processingAudio) { _, _ in
                 guard !hovering, morphPhase == .idle else { return }
-                applyPose(targetRestPose(listening: listening, voice: voiceActive), animation: Self.morphSpring)
+                applyPose(restingPose, animation: Self.morphSpring)
             }
-            .task(id: hoverTrigger) {
+            .task(id: hovering ? hoverTrigger : nil) {
                 guard hoverTrigger > 0, hovering, !reduceMotion else { return }
                 await runHoverAccent(activeHoverExpression)
             }
-            .task(id: AnimationLoopKey(enabled: !reduceMotion, listening: isListening)) {
-                guard !reduceMotion else {
-                    if !hovering { pose = targetRestPose(listening: isListening, voice: voiceActive) }
-                    return
-                }
-                guard isListening else {
-                    if !hovering, morphPhase == .idle { withAnimation(Self.gentleSpring) { pose = .pausedSleep } }
-                    return
-                }
-                if !hovering, morphPhase == .idle {
-                    withAnimation(Self.morphSpring) { pose = targetRestPose(listening: true, voice: voiceActive) }
-                }
-                var lastAction = -1
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(Double.random(in: 0.90...2.25)))
-                    guard !Task.isCancelled else { break }
-                    if hovering || morphPhase != .idle { continue }
-                    if voiceActive {
-                        if Bool.random() { await performBlink(double: false, restore: .listeningPerk) }
-                        continue
-                    }
-                    let action = pickNextIdleAction(excluding: lastAction)
-                    lastAction = action
-                    await runIdleExpression(action)
-                }
+            .task(id: StandbyCycle(available: inStandby, reduceMotion: reduceMotion)) {
+                guard canContinueIdle else { return }
+                await runStandbyCycle()
             }
             .accessibilityHidden(true)
     }
@@ -120,12 +83,38 @@ struct CompactMascotView: View {
         switch morphPhase {
         case .arrivingFromCaptions: .happyGreet(dir: Bool.random() ? 1 : -1)
         case .expandingToCaptions: .wakeExpand
-        case .idle: targetRestPose(listening: isListening, voice: voiceActive)
+        case .idle: restingPose
         }
     }
 
-    private func targetRestPose(listening: Bool, voice: Bool) -> BotVisorPose {
-        listening ? (voice ? .listeningPerk : .neutral) : .pausedSleep
+    private var restingPose: BotVisorPose {
+        processingAudio && voiceActive ? .listeningPerk : .neutral
+    }
+
+    private var inStandby: Bool {
+        visible && !hovering && !processingAudio && !voiceActive && morphPhase == .idle
+    }
+
+    private func runStandbyCycle() async {
+        sleeping = false
+        applyPose(.neutral, animation: Self.morphSpring)
+        let clock = ContinuousClock()
+        let end = clock.now + .seconds(16)
+
+        if reduceMotion {
+            try? await clock.sleep(until: end)
+        } else {
+            while canContinueIdle, clock.now < end {
+                let next = clock.now + .seconds(Double.random(in: 0.90...2.25))
+                try? await clock.sleep(until: min(next, end))
+                guard canContinueIdle, clock.now < end else { break }
+                await runIdleExpression(idleExpressions.next())
+            }
+        }
+
+        guard canContinueIdle else { return }
+        sleeping = true
+        applyPose(.pausedSleep, animation: Self.gentleSpring)
     }
 
     private func pickNextHoverExpression() -> Int {
@@ -187,7 +176,7 @@ struct CompactMascotView: View {
     }
 
     private var canContinueIdle: Bool {
-        !Task.isCancelled && isListening && !hovering && !voiceActive && morphPhase == .idle
+        !Task.isCancelled && inStandby
     }
 
     private func playSequence(_ steps: [(BotVisorPose, Animation, Double)], returnToNeutral: Bool = true) async {
@@ -202,19 +191,6 @@ struct CompactMascotView: View {
         if returnToNeutral, canContinueIdle {
             withAnimation(Self.morphSpring) { pose = .neutral }
         }
-    }
-
-    private func pickNextIdleAction(excluding previous: Int) -> Int {
-        for _ in 0..<4 {
-            var r = Double.random(in: 0..<Self.totalIdleWeight)
-            var chosen = 0
-            for (id, w) in Self.idleWeights {
-                r -= w
-                if r <= 0 { chosen = id; break }
-            }
-            if chosen != previous || chosen <= 1 { return chosen }
-        }
-        return 0
     }
 
     private func runIdleExpression(_ action: Int) async {
@@ -304,12 +280,45 @@ struct CompactMascotView: View {
         case 16:
             await playSequence([(.symmetric(BotEyeSpec(openness: 0.82, widthScale: 1.02, topSlant: 0.54), lookX: dir * 0.58, lookY: -0.38, tilt: dir * 2.0),
                                  Self.morphSpring, Double.random(in: 0.80...1.20))])
-        default:
+        case 17:
             await playSequence([(.symmetric(BotEyeSpec(openness: 0.54, widthScale: 1.04, topCrop: 0.48), lookY: 0.42, tilt: dir * 2.2, bounceY: 1.4),
                                  .easeInOut(duration: 0.55), 0.62),
                                 (.symmetric(BotEyeSpec(openness: 1.15, widthScale: 1.04), lookY: -0.15, bounceY: -1.2), Self.snappySpring, 0.22)],
                                returnToNeutral: false)
             if canContinueIdle { await performBlink(double: true, restore: .neutral) }
+        case 18..<29:
+            await playSequence([(initialHoverPose(for: action - 18), Self.morphSpring, 0.65)])
+        case 29..<MascotIdleExpressions.count:
+            await playSequence([(extraIdlePose(for: action, direction: dir), Self.gentleSpring, 0.85)])
+        default:
+            break
+        }
+    }
+
+    private func extraIdlePose(for action: Int, direction: Double) -> BotVisorPose {
+        switch action {
+        case 29:
+            return .symmetric(.standard, lookX: direction * 0.58, lookY: -0.72, tilt: direction * -4)
+        case 30:
+            return .symmetric(BotEyeSpec(openness: 0.63, widthScale: 1.25, roundness: 0.82), lookY: 0.52, bounceY: 0.9)
+        case 31:
+            return .asymmetric(leftFirst: direction > 0, a: BotEyeSpec(widthScale: 1.19, starPinch: 0.95),
+                               b: BotEyeSpec(openness: 0.32, widthScale: 1.1, arcBend: 0.68), tilt: direction * 4)
+        case 32:
+            return .symmetric(BotEyeSpec(openness: 0.82, widthScale: 1.06, chevron: 0.82), lookX: direction * 0.15, lookY: 0.37, tilt: direction * 7)
+        case 33:
+            return .asymmetric(leftFirst: direction > 0, a: BotEyeSpec(openness: 1.12, widthScale: 1.2, heartMorph: 0.9),
+                               b: BotEyeSpec(openness: 0.84, arcBend: 0.94), lookX: direction * 0.18, bounceY: -0.8)
+        case 34:
+            return .symmetric(BotEyeSpec(openness: 0.52, widthScale: 1.22, topSlant: -0.72), lookX: direction * 0.45, tilt: direction * -3)
+        case 35:
+            return .asymmetric(leftFirst: direction < 0, a: BotEyeSpec(openness: 1.18, widthScale: 1.24, roundness: 1.0, innerCutout: 0.65),
+                               b: BotEyeSpec(openness: 0.56, roundness: 0.5, bottomCrop: 0.3), lookX: direction * 0.42)
+        case 36:
+            return .asymmetric(leftFirst: direction > 0, a: BotEyeSpec(openness: 0.92, crossMorph: 0.9),
+                               b: BotEyeSpec(openness: 0.88, chevron: 0.9), lookY: 0.16, tilt: direction * 5)
+        default:
+            return .symmetric(BotEyeSpec(openness: 1.28, widthScale: 0.64, roundness: 1.0), lookY: -0.66, bounceY: -1.2)
         }
     }
 
@@ -329,9 +338,27 @@ struct CompactMascotView: View {
     }
 }
 
-private struct AnimationLoopKey: Equatable {
-    let enabled: Bool
-    let listening: Bool
+private struct StandbyCycle: Equatable {
+    let available: Bool
+    let reduceMotion: Bool
+}
+
+struct MascotIdleExpressions {
+    static let count = 38
+    private var remaining: [Int] = []
+    private var previous: Int?
+
+    mutating func next() -> Int {
+        if remaining.isEmpty {
+            remaining = (0..<Self.count).shuffled()
+            if remaining.last == previous {
+                remaining.swapAt(0, remaining.count - 1)
+            }
+        }
+        let action = remaining.removeLast()
+        previous = action
+        return action
+    }
 }
 
 private struct BotEyeSpec: VectorArithmetic, Sendable {

@@ -1,6 +1,17 @@
 import AppKit
 import Testing
 
+@Test func mascotStandbyOffersAll38ActionsBeforeRepeating() {
+    var expressions = MascotIdleExpressions()
+    var previous: Int?
+    for _ in 0..<6 {
+        let cycle = (0..<38).map { _ in expressions.next() }
+        #expect(Set(cycle) == Set(0..<38))
+        #expect(cycle.first != previous)
+        previous = cycle.last
+    }
+}
+
 @Test(arguments: Array(0..<96))
 @MainActor
 func movingToAnotherDisplayFitsTheVisibleFrame(seed: Int) {

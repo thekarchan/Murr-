@@ -131,9 +131,10 @@ struct CaptionOverlay: View {
     private func compactMascotView(appearance: CaptionAppearance, live: LiveCaptions) -> some View {
         CompactMascotView(
             appearance: appearance,
-            isListening: controller.isWorking,
+            processingAudio: controller.isWorking,
             voiceActive: live.voiceActive,
             hovering: hovering && !morph.isCanvasMode,
+            visible: live.visible,
             morphPhase: morph.phase
         )
         .overlay(alignment: .topTrailing) {
