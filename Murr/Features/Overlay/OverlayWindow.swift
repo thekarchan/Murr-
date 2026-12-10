@@ -411,7 +411,12 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
         ))
         host.sizingOptions = []
         host.safeAreaRegions = []
-        panel.contentView = host
+        // Keep the panel's frame under AppKit control during SwiftUI animations.
+        let contentView = NSView(frame: NSRect(origin: .zero, size: initialFrame.size))
+        host.frame = contentView.bounds
+        host.autoresizingMask = [.width, .height]
+        contentView.addSubview(host)
+        panel.contentView = contentView
         panel.onFinishResize = { [weak self] in self?.saveFrame() }
         panel.onCompactTap = { [weak self] in self?.controller.live.expandFromPeek() }
         panel.delegate = self
