@@ -23,7 +23,20 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
 
     private let controller: MurrController
     private let morphState = OverlayMorphState()
+    private let playState = MascotPlayState()
+    private var quips = MascotQuips()
     private var window: NSWindow?
+    private var speechPanel: NSPanel?
+    private var speechTailOnRight = true
+    private var speechDismissTask: Task<Void, Never>?
+    private var mouseMoveGlobalMonitor: Any?
+    private var mouseMoveLocalMonitor: Any?
+    private var lastMouseSampleTime: TimeInterval = 0
+    private var dodgeBudget = 2
+    private var dodgeCooldownUntil: TimeInterval = 0
+    private var dodgeAnimatingUntil: TimeInterval = 0
+    private var lastDodgeEndTime: TimeInterval = 0
+    private var lastHoverQuipTime: TimeInterval = 0
     private var expandedFrame: NSRect = .zero
     private var isCompact = false
     private var isMorphing = false
@@ -35,6 +48,15 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
 
     init(controller: MurrController) {
         self.controller = controller
+        super.init()
+        playState.onRequestIdleChatter = { [weak self] in
+            self?.triggerIdleChatter()
+        }
+    }
+
+    isolated deinit {
+        stopStandbyInteractionMonitors()
+        dismissSpeechBubble(animated: false)
     }
 
     func show() {
@@ -62,6 +84,7 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
             panel.alphaValue = 1
             panel.orderFrontRegardless()
         }
+        syncStandbyMonitors()
     }
 
     func moveToNextDisplay() {
@@ -83,6 +106,9 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
     func hide() {
         guard visible || window?.isVisible == true else { return }
         visible = false
+        stopStandbyInteractionMonitors()
+        dismissSpeechBubble(animated: false)
+        playState.reset()
         visibilityTask?.cancel()
         visibilityTask = nil
         if let panel = window as? FloatingCaptionPanel, isMorphing {
@@ -126,6 +152,13 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
         morphSettleTask = nil
         isCompact = compact
         panel.isCompactMode = compact
+        if !compact {
+            stopStandbyInteractionMonitors()
+            dismissSpeechBubble(animated: false)
+            playState.reset()
+        } else {
+            dismissSpeechBubble(animated: false)
+        }
 
         let expandedTarget = clampedExpandedFrame(expandedFrame, on: panel.screen)
         expandedFrame = expandedTarget
@@ -154,6 +187,7 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
             panel.ignoresMouseEvents = false
             panel.hasShadow = true
             panel.setFrame(target, display: true)
+            syncStandbyMonitors()
             return
         }
 
@@ -261,7 +295,10 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
                 try? await Task.sleep(for: .milliseconds(320))
                 guard let self, self.morphGeneration == settleGeneration, self.isCompact else { return }
                 self.morphState.phase = .idle
+                self.syncStandbyMonitors()
             }
+        } else {
+            stopStandbyInteractionMonitors()
         }
     }
 
@@ -279,6 +316,11 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
         panel.collectionBehavior = pinned
             ? [.canJoinAllSpaces, .fullScreenAuxiliary]
             : [.canJoinAllSpaces]
+        if let speechPanel {
+            speechPanel.isFloatingPanel = pinned
+            speechPanel.level = panel.level
+            speechPanel.collectionBehavior = panel.collectionBehavior
+        }
         guard panel.isVisible else { return }
         if pinned {
             panel.orderFrontRegardless()
@@ -294,7 +336,13 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
     }
 
     func windowDidEndLiveResize(_ notification: Notification) { saveFrame() }
-    func windowDidMove(_ notification: Notification) { saveFrame() }
+    func windowDidMove(_ notification: Notification) {
+        saveFrame()
+        if isCompact, !isMorphing {
+            repositionSpeechBubble()
+            playState.noteActivity()
+        }
+    }
 
     private func saveFrame() {
         guard let window, !isMorphing else { return }
@@ -402,12 +450,14 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
         let host = ResizeTrackingHostingView(rootView: CaptionOverlay(
             controller: controller,
             morph: morphState,
+            playState: playState,
             pin: { [weak self] in self?.controller.preferences.pinned.toggle() },
             hide: { [weak self] in
                 self?.onUserHide?()
                 self?.hide()
             },
-            setCompact: { [weak self] compact in self?.setCompact(compact) }
+            setCompact: { [weak self] compact in self?.setCompact(compact) },
+            onMascotHoverChange: { [weak self] hovering in self?.handleMascotHoverChange(hovering) }
         ))
         host.sizingOptions = []
         host.safeAreaRegions = []
@@ -418,9 +468,414 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
         contentView.addSubview(host)
         panel.contentView = contentView
         panel.onFinishResize = { [weak self] in self?.saveFrame() }
-        panel.onCompactTap = { [weak self] in self?.controller.live.expandFromPeek() }
+        panel.onCompactTap = { [weak self] in self?.handleCompactTap() }
         panel.delegate = self
         window = panel
+    }
+
+    private var canPlayStandby: Bool {
+        visible && isCompact && !isMorphing && !controller.isWorking
+            && !controller.live.voiceActive && !controller.live.playbackActive
+    }
+
+    private var preferChineseQuips: Bool {
+        Locale.preferredLanguages.first?.hasPrefix("zh") == true
+            || controller.preferences.targetLanguage.hasPrefix("zh")
+    }
+
+    private func syncStandbyMonitors() {
+        if visible && isCompact && !isMorphing {
+            startStandbyInteractionMonitors()
+        } else {
+            stopStandbyInteractionMonitors()
+        }
+    }
+
+    private func startStandbyInteractionMonitors() {
+        if mouseMoveGlobalMonitor == nil {
+            mouseMoveGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handlePointerMoved()
+                }
+            }
+        }
+        if mouseMoveLocalMonitor == nil {
+            mouseMoveLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
+                self?.handlePointerMoved()
+                return event
+            }
+        }
+    }
+
+    private func stopStandbyInteractionMonitors() {
+        if let monitor = mouseMoveGlobalMonitor {
+            NSEvent.removeMonitor(monitor)
+            mouseMoveGlobalMonitor = nil
+        }
+        if let monitor = mouseMoveLocalMonitor {
+            NSEvent.removeMonitor(monitor)
+            mouseMoveLocalMonitor = nil
+        }
+    }
+
+    private func handlePointerMoved() {
+        let now = Date.timeIntervalSinceReferenceDate
+        guard now - lastMouseSampleTime >= 0.032 else { return }
+        lastMouseSampleTime = now
+
+        guard canPlayStandby, let panel = window as? FloatingCaptionPanel, panel.isVisible else {
+            if playState.lookTarget != nil { playState.lookTarget = nil }
+            if speechPanel?.isVisible == true, !isCompact || controller.isWorking {
+                dismissSpeechBubble(animated: true)
+            }
+            return
+        }
+
+        let cursor = NSEvent.mouseLocation
+        let frame = panel.frame
+        let center = NSPoint(x: frame.midX, y: frame.midY)
+        let dx = cursor.x - center.x
+        let dy = cursor.y - center.y
+        let dist = hypot(dx, dy)
+
+        if playState.sleeping && dist < 165 {
+            playState.noteActivity()
+            playState.trigger(.wake)
+            showSpeech(kind: .wake, duration: 2.3)
+        }
+
+        if dist < 230 {
+            let lookX = max(-1, min(1, dx / 150))
+            let lookY = max(-1, min(1, -dy / 120))
+            let next = CGPoint(x: lookX, y: lookY)
+            if playState.lookTarget == nil
+                || hypot((playState.lookTarget?.x ?? 0) - next.x, (playState.lookTarget?.y ?? 0) - next.y) > 0.04 {
+                playState.lookTarget = next
+            }
+        } else if playState.lookTarget != nil {
+            playState.lookTarget = nil
+        }
+
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              dist < 56,
+              now >= dodgeAnimatingUntil,
+              NSEvent.pressedMouseButtons == 0,
+              NSEvent.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty
+        else { return }
+
+        if now >= dodgeCooldownUntil && dodgeBudget == 0 {
+            dodgeBudget = Int.random(in: 1...2)
+        }
+        guard dodgeBudget > 0, now >= dodgeCooldownUntil else { return }
+
+        performPlayfulDodge(panel: panel, awayFrom: cursor, now: now)
+    }
+
+    private func performPlayfulDodge(panel: FloatingCaptionPanel, awayFrom cursor: NSPoint, now: TimeInterval) {
+        guard let visibleFrame = (panel.screen ?? NSScreen.main)?.visibleFrame else { return }
+        let origin = panel.frame.origin
+        let distance = CGFloat.random(in: 76...112)
+        let jitter = CGFloat.random(in: -0.45...0.45)
+        let target = MascotDodgePlanner.targetOrigin(
+            for: panel.frame,
+            awayFrom: cursor,
+            within: visibleFrame,
+            distance: distance,
+            angleJitter: jitter
+        )
+        let moveX = target.x - origin.x
+        let moveY = target.y - origin.y
+        let moveLen = hypot(moveX, moveY)
+        guard moveLen >= 18 else { return }
+
+        dodgeBudget -= 1
+        if dodgeBudget <= 0 {
+            dodgeCooldownUntil = now + Double.random(in: 13...18)
+        }
+        dodgeAnimatingUntil = now + 0.30
+        lastDodgeEndTime = now + 0.30
+
+        playState.noteActivity()
+        playState.trigger(.dodge(dirX: Double(moveX / moveLen), dirY: Double(-moveY / moveLen)))
+
+        let targetFrame = NSRect(origin: target, size: panel.frame.size)
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.22
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
+            panel.animator().setFrame(targetFrame, display: true)
+        }
+
+        if dodgeBudget == 1 || Double.random(in: 0..<1) < 0.78 {
+            showSpeech(kind: .dodge, duration: 2.3, anchorFrame: targetFrame)
+        } else {
+            repositionSpeechBubble(anchorFrame: targetFrame, animated: true)
+        }
+    }
+
+    private func handleMascotHoverChange(_ hovering: Bool) {
+        guard hovering, canPlayStandby else { return }
+        let now = Date.timeIntervalSinceReferenceDate
+        playState.noteActivity()
+        if now - lastDodgeEndTime < 4.2 && dodgeBudget == 0 {
+            lastDodgeEndTime = 0
+            playState.trigger(.caught)
+            showSpeech(kind: .poke, duration: 2.5)
+        } else if now - lastHoverQuipTime > 9.0, Double.random(in: 0..<1) < 0.45 {
+            lastHoverQuipTime = now
+            showSpeech(kind: .hover, duration: 2.4)
+        }
+    }
+
+    private func handleCompactTap() {
+        if controller.live.hasCaptions {
+            dismissSpeechBubble(animated: false)
+            controller.live.expandFromPeek()
+            return
+        }
+        guard canPlayStandby else { return }
+        playState.noteActivity()
+        playState.trigger(.poke)
+        showSpeech(kind: .poke, duration: 2.4)
+    }
+
+    private func triggerIdleChatter() {
+        guard canPlayStandby, speechPanel?.isVisible != true else { return }
+        playState.trigger(.chatter)
+        showSpeech(kind: .idle, duration: 2.8)
+    }
+
+    private func showSpeech(kind: MascotQuipKind, duration: Double, anchorFrame: NSRect? = nil) {
+        guard canPlayStandby, let panel = window as? FloatingCaptionPanel, panel.isVisible else { return }
+        let line = quips.next(for: kind, preferChinese: preferChineseQuips)
+        guard !line.isEmpty else { return }
+        let mascotRect = anchorFrame ?? panel.frame
+        let visibleFrame = (panel.screen ?? NSScreen.main)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        let speech = MascotSpeech(text: line)
+        playState.speech = speech
+
+        let bubble = ensureSpeechPanel(matching: panel)
+        let hosting = NSHostingView(rootView: MascotSpeechBubbleView(
+            text: line,
+            appearance: controller.preferences.appearance,
+            tailOnRight: true
+        ))
+        let measured = hosting.fittingSize
+        let layout = MascotBubbleLayout.frame(for: measured, beside: mascotRect, within: visibleFrame)
+        speechTailOnRight = layout.tailOnRight
+        hosting.rootView = MascotSpeechBubbleView(
+            text: line,
+            appearance: controller.preferences.appearance,
+            tailOnRight: layout.tailOnRight
+        )
+        hosting.frame = NSRect(origin: .zero, size: layout.frame.size)
+        bubble.contentView = hosting
+        bubble.setFrame(layout.frame, display: true)
+
+        speechDismissTask?.cancel()
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if reduceMotion {
+            bubble.alphaValue = 1
+            bubble.order(.above, relativeTo: panel.windowNumber)
+        } else {
+            let startOrigin = NSPoint(
+                x: layout.frame.origin.x + (layout.tailOnRight ? 6 : -6),
+                y: layout.frame.origin.y
+            )
+            bubble.setFrameOrigin(startOrigin)
+            bubble.alphaValue = 0
+            bubble.order(.above, relativeTo: panel.windowNumber)
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.20
+                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                bubble.animator().alphaValue = 1
+                bubble.animator().setFrameOrigin(layout.frame.origin)
+            }
+        }
+
+        let speechID = speech.id
+        speechDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(duration))
+            guard !Task.isCancelled, let self, self.playState.speech?.id == speechID else { return }
+            self.dismissSpeechBubble(animated: true)
+        }
+    }
+
+    private func repositionSpeechBubble(anchorFrame: NSRect? = nil, animated: Bool = false) {
+        guard let bubble = speechPanel, bubble.isVisible,
+              let panel = window as? FloatingCaptionPanel else { return }
+        let mascotRect = anchorFrame ?? panel.frame
+        let visibleFrame = (panel.screen ?? NSScreen.main)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let layout = MascotBubbleLayout.frame(for: bubble.frame.size, beside: mascotRect, within: visibleFrame)
+        if layout.tailOnRight != speechTailOnRight,
+           let text = playState.speech?.text,
+           let host = bubble.contentView as? NSHostingView<MascotSpeechBubbleView> {
+            speechTailOnRight = layout.tailOnRight
+            host.rootView = MascotSpeechBubbleView(
+                text: text,
+                appearance: controller.preferences.appearance,
+                tailOnRight: layout.tailOnRight
+            )
+        }
+        if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.22
+                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
+                bubble.animator().setFrameOrigin(layout.frame.origin)
+            }
+        } else {
+            bubble.setFrameOrigin(layout.frame.origin)
+        }
+    }
+
+    private func dismissSpeechBubble(animated: Bool) {
+        speechDismissTask?.cancel()
+        speechDismissTask = nil
+        playState.speech = nil
+        guard let bubble = speechPanel, bubble.isVisible else { return }
+        if !animated || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            bubble.orderOut(nil)
+            bubble.alphaValue = 1
+            return
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.18
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 1.0, 0.5, 1.0)
+            bubble.animator().alphaValue = 0
+        } completionHandler: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.playState.speech == nil else { return }
+                self.speechPanel?.orderOut(nil)
+                self.speechPanel?.alphaValue = 1
+            }
+        }
+    }
+
+    private func ensureSpeechPanel(matching parent: NSPanel) -> NSPanel {
+        if let speechPanel {
+            speechPanel.isFloatingPanel = parent.isFloatingPanel
+            speechPanel.level = parent.level
+            speechPanel.collectionBehavior = parent.collectionBehavior
+            return speechPanel
+        }
+        let panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 120, height: 28),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.ignoresMouseEvents = true
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.isFloatingPanel = parent.isFloatingPanel
+        panel.level = parent.level
+        panel.collectionBehavior = parent.collectionBehavior
+        speechPanel = panel
+        return panel
+    }
+}
+
+enum MascotDodgePlanner {
+    static let defaultPadding: CGFloat = 16
+
+    static func targetOrigin(
+        for mascotFrame: NSRect,
+        awayFrom cursor: NSPoint,
+        within visibleFrame: NSRect,
+        padding: CGFloat = defaultPadding,
+        distance: CGFloat = 92,
+        angleJitter: CGFloat = 0
+    ) -> NSPoint {
+        let padX = min(padding, max(0, (visibleFrame.width - mascotFrame.width) * 0.5))
+        let padY = min(padding, max(0, (visibleFrame.height - mascotFrame.height) * 0.5))
+        let minX = visibleFrame.minX + padX
+        let maxX = max(minX, visibleFrame.maxX - mascotFrame.width - padX)
+        let minY = visibleFrame.minY + padY
+        let maxY = max(minY, visibleFrame.maxY - mascotFrame.height - padY)
+
+        let center = NSPoint(x: mascotFrame.midX, y: mascotFrame.midY)
+        let awayX = center.x - cursor.x
+        let awayY = center.y - cursor.y
+        let baseAngle = hypot(awayX, awayY) > 1 ? atan2(awayY, awayX) : .pi
+
+        func clamp(_ point: NSPoint) -> NSPoint {
+            NSPoint(
+                x: max(minX, min(maxX, point.x)).rounded(),
+                y: max(minY, min(maxY, point.y)).rounded()
+            )
+        }
+
+        let candidateAngles: [CGFloat] = [
+            baseAngle + angleJitter,
+            baseAngle + .pi * 0.36,
+            baseAngle - .pi * 0.36,
+            baseAngle + .pi * 0.65,
+            baseAngle - .pi * 0.65,
+            baseAngle + .pi * 0.92,
+            baseAngle - .pi * 0.92
+        ]
+
+        var bestPoint = clamp(mascotFrame.origin)
+        var bestScore: CGFloat = -.greatestFiniteMagnitude
+
+        for (index, angle) in candidateAngles.enumerated() {
+            let proposed = clamp(NSPoint(
+                x: mascotFrame.origin.x + cos(angle) * distance,
+                y: mascotFrame.origin.y + sin(angle) * distance
+            ))
+            let moveDist = hypot(proposed.x - mascotFrame.origin.x, proposed.y - mascotFrame.origin.y)
+            let proposedCenter = NSPoint(
+                x: proposed.x + mascotFrame.width * 0.5,
+                y: proposed.y + mascotFrame.height * 0.5
+            )
+            let cursorDist = hypot(proposedCenter.x - cursor.x, proposedCenter.y - cursor.y)
+            let primaryBonus: CGFloat = index == 0 && moveDist >= distance * 0.65 ? 18 : 0
+            let score = min(moveDist, distance) + cursorDist * 1.15 + primaryBonus
+            if score > bestScore {
+                bestScore = score
+                bestPoint = proposed
+            }
+        }
+        return bestPoint
+    }
+}
+
+enum MascotBubbleLayout {
+    static let gap: CGFloat = 8
+    static let screenMargin: CGFloat = 8
+
+    static func frame(for bubbleSize: NSSize, beside mascotFrame: NSRect, within visibleFrame: NSRect) -> (frame: NSRect, tailOnRight: Bool) {
+        let width = max(1, bubbleSize.width.rounded(.up))
+        let height = max(1, bubbleSize.height.rounded(.up))
+
+        let leftX = mascotFrame.minX - gap - width
+        let rightX = mascotFrame.maxX + gap
+        let fitsLeft = leftX >= visibleFrame.minX + screenMargin
+        let fitsRight = rightX + width <= visibleFrame.maxX - screenMargin
+
+        let tailOnRight: Bool
+        let rawX: CGFloat
+        if fitsLeft || !fitsRight {
+            tailOnRight = true
+            rawX = leftX
+        } else {
+            tailOnRight = false
+            rawX = rightX
+        }
+
+        let minX = visibleFrame.minX + screenMargin
+        let maxX = max(minX, visibleFrame.maxX - width - screenMargin)
+        let minY = visibleFrame.minY + screenMargin
+        let maxY = max(minY, visibleFrame.maxY - height - screenMargin)
+
+        let clampedX = max(minX, min(maxX, rawX)).rounded()
+        let clampedY = max(minY, min(maxY, mascotFrame.midY - height * 0.5)).rounded()
+        return (NSRect(x: clampedX, y: clampedY, width: width, height: height), tailOnRight)
     }
 }
 

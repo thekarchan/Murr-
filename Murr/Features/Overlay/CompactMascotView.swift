@@ -4,6 +4,106 @@ enum MascotMorphPhase: Equatable, Sendable {
     case idle, arrivingFromCaptions, expandingToCaptions
 }
 
+enum MascotReaction: Equatable, Sendable {
+    case dodge(dirX: Double, dirY: Double)
+    case poke
+    case caught
+    case wake
+    case chatter
+}
+
+enum MascotQuipKind: CaseIterable, Hashable, Sendable {
+    case dodge, poke, hover, idle, wake
+}
+
+struct MascotSpeech: Equatable, Sendable {
+    let id: UUID
+    let text: String
+
+    init(id: UUID = UUID(), text: String) {
+        self.id = id
+        self.text = text
+    }
+}
+
+@MainActor @Observable
+final class MascotPlayState {
+    var lookTarget: CGPoint?
+    var reaction: MascotReaction?
+    var reactionTrigger = 0
+    var wakeEpoch = 0
+    var sleeping = false
+    var speech: MascotSpeech?
+    @ObservationIgnored var onRequestIdleChatter: (() -> Void)?
+
+    func trigger(_ reaction: MascotReaction) {
+        self.reaction = reaction
+        reactionTrigger &+= 1
+    }
+
+    func noteActivity() {
+        wakeEpoch &+= 1
+    }
+
+    func reset() {
+        lookTarget = nil
+        reaction = nil
+        sleeping = false
+        speech = nil
+    }
+}
+
+struct MascotQuips: Sendable {
+    private var decks: [MascotQuipKind: [String]] = [:]
+    private var previous: [MascotQuipKind: String] = [:]
+
+    static func lines(for kind: MascotQuipKind, preferChinese: Bool) -> [String] {
+        if preferChinese {
+            switch kind {
+            case .dodge:
+                return ["抓不到我~", "溜了溜了!", "嘿咻，躲开!", "别戳啦~", "差点被抓到!", "略略略~", "煤球闪现!", "在这边哦~"]
+            case .poke:
+                return ["哎呀被抓到了", "好痒好痒!", "干嘛戳我呀~", "煤球投降!", "嘻嘻，你好呀", "摸摸头~", "别捏扁啦!"]
+            case .hover:
+                return ["看什么看呀~", "随时待命!", "找我玩吗?", "眨眨眼~", "嘻嘻~", "我在哦!"]
+            case .idle:
+                return ["好安静呀~", "放点声音嘛", "煤球巡逻中…", "蹦跶一下!", "竖起耳朵听~", "今天听点啥?", "摸鱼中，勿扰~", "咕噜咕噜~", "有没有人说话呀?", "偷偷看你一眼"]
+            case .wake:
+                return ["唔！我没睡着!", "精神着呢!", "来啦来啦!", "被你吵醒啦~"]
+            }
+        } else {
+            switch kind {
+            case .dodge:
+                return ["Too slow~", "Catch me!", "Nope, over here!", "Whoosh!", "Missed me~", "Hehe, nope!", "Boing!"]
+            case .poke:
+                return ["Okay, you got me!", "Hehe, tickles!", "Boop!", "I surrender~", "Hey there!", "Squishy!"]
+            case .hover:
+                return ["Peekaboo~", "Ready when you are!", "Wanna play?", "Hi there~", "Hehe~"]
+            case .idle:
+                return ["So quiet here~", "Play something!", "On patrol…", "Just vibing~", "Ears perked!", "Anyone talking?", "Purring along~"]
+            case .wake:
+                return ["I'm awake!", "Wasn't sleeping!", "Up and ready!"]
+            }
+        }
+    }
+
+    mutating func next(for kind: MascotQuipKind, preferChinese: Bool) -> String {
+        let pool = Self.lines(for: kind, preferChinese: preferChinese)
+        guard !pool.isEmpty else { return "" }
+        var deck = decks[kind] ?? []
+        if deck.isEmpty || !deck.allSatisfy(pool.contains) {
+            deck = pool.shuffled()
+            if deck.count > 1, deck.last == previous[kind] {
+                deck.swapAt(0, deck.count - 1)
+            }
+        }
+        let line = deck.removeLast()
+        decks[kind] = deck
+        previous[kind] = line
+        return line
+    }
+}
+
 struct CompactMascotView: View {
     let appearance: CaptionAppearance
     let processingAudio: Bool
@@ -11,6 +111,7 @@ struct CompactMascotView: View {
     let hovering: Bool
     let visible: Bool
     var morphPhase: MascotMorphPhase = .idle
+    var playState: MascotPlayState = MascotPlayState()
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -20,19 +121,22 @@ struct CompactMascotView: View {
     @State private var activeHoverExpression = 0
     @State private var hoverTrigger = 0
     @State private var sleeping = false
+    @State private var playingReaction = false
     @State private var idleExpressions = MascotIdleExpressions()
 
     private static let hoverExpressionCount = 11
+    private static let standbyAwakeSeconds: Double = 150
     private static let morphSpring: Animation = .spring(duration: 0.25, bounce: 0.14)
     private static let snappySpring: Animation = .spring(duration: 0.19, bounce: 0.18)
+    private static let bouncySpring: Animation = .spring(duration: 0.22, bounce: 0.34)
     private static let gentleSpring: Animation = .spring(duration: 0.38, bounce: 0.08)
     private static let blinkClose: Animation = .easeOut(duration: 0.07)
     private static let blinkOpen: Animation = .spring(duration: 0.12, bounce: 0.12)
 
     var body: some View {
         let baseOpacity = max(0.92, appearance.originalOpacity)
-        let awake = !sleeping || processingAudio || hovering || morphPhase != .idle
-        let eyeColor = appearance.originalColor.color.opacity(awake ? baseOpacity : baseOpacity * 0.68)
+        let awake = !sleeping || processingAudio || hovering || morphPhase != .idle || playingReaction
+        let eyeColor = appearance.originalColor.color.opacity(awake ? baseOpacity : baseOpacity * 0.72)
 
         BotVisorCanvas(pose: pose, eyeColor: eyeColor, glowEnabled: !reduceTransparency && awake)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -55,25 +159,57 @@ struct CompactMascotView: View {
             }
             .onChange(of: hovering) { _, isHovering in
                 if isHovering {
+                    sleeping = false
+                    playState.sleeping = false
                     let next = pickNextHoverExpression()
                     lastHoverExpression = next
                     activeHoverExpression = next
                     hoverTrigger &+= 1
                     applyPose(initialHoverPose(for: next), animation: Self.snappySpring)
-                } else if morphPhase == .idle {
+                } else if morphPhase == .idle, !playingReaction {
                     applyPose(restingPose, animation: Self.morphSpring)
                 }
             }
-            .onChange(of: processingAudio) { _, _ in
+            .onChange(of: processingAudio) { _, active in
+                if active {
+                    sleeping = false
+                    playState.sleeping = false
+                }
                 guard !hovering, morphPhase == .idle else { return }
                 applyPose(restingPose, animation: Self.morphSpring)
+            }
+            .onChange(of: playState.lookTarget) { _, target in
+                guard inStandby, !sleeping, !playingReaction, !reduceMotion else { return }
+                if let target {
+                    withAnimation(.spring(duration: 0.16, bounce: 0.12)) {
+                        pose.lookX = Double(target.x)
+                        pose.lookY = Double(target.y)
+                        pose.tilt = Double(target.x) * 3.6
+                    }
+                } else {
+                    withAnimation(Self.gentleSpring) {
+                        pose.lookX = 0
+                        pose.lookY = 0
+                        pose.tilt = 0
+                    }
+                }
+            }
+            .task(id: playState.reactionTrigger) {
+                guard playState.reactionTrigger > 0, let reaction = playState.reaction else { return }
+                await runReaction(reaction)
             }
             .task(id: hovering ? hoverTrigger : nil) {
                 guard hoverTrigger > 0, hovering, !reduceMotion else { return }
                 await runHoverAccent(activeHoverExpression)
             }
-            .task(id: StandbyCycle(available: inStandby, reduceMotion: reduceMotion)) {
-                guard canContinueIdle else { return }
+            .task(id: StandbyCycle(available: inStandby, reduceMotion: reduceMotion, wakeEpoch: playState.wakeEpoch)) {
+                guard canContinueIdle else {
+                    if !inStandby {
+                        sleeping = false
+                        playState.sleeping = false
+                    }
+                    return
+                }
                 await runStandbyCycle()
             }
             .accessibilityHidden(true)
@@ -97,24 +233,192 @@ struct CompactMascotView: View {
 
     private func runStandbyCycle() async {
         sleeping = false
-        applyPose(.neutral, animation: Self.morphSpring)
+        playState.sleeping = false
+        if !playingReaction {
+            applyPose(.neutral, animation: Self.morphSpring)
+        }
         let clock = ContinuousClock()
-        let end = clock.now + .seconds(16)
+        let end = clock.now + .seconds(Self.standbyAwakeSeconds)
+        var nextChatter = clock.now + .seconds(Double.random(in: 14...26))
 
         if reduceMotion {
             try? await clock.sleep(until: end)
         } else {
             while canContinueIdle, clock.now < end {
-                let next = clock.now + .seconds(Double.random(in: 0.90...2.25))
+                let next = clock.now + .seconds(Double.random(in: 0.78...1.95))
                 try? await clock.sleep(until: min(next, end))
                 guard canContinueIdle, clock.now < end else { break }
+                if playingReaction { continue }
+                if let target = playState.lookTarget {
+                    // Cursor is nearby: stay attentively tracking it with occasional playful blinks or bounces.
+                    if Double.random(in: 0..<1) < 0.35 {
+                        let focused = BotVisorPose(lookX: Double(target.x), lookY: Double(target.y), tilt: Double(target.x) * 3.6)
+                        await performBlink(double: Bool.random(), restore: focused)
+                    } else {
+                        let curious = BotVisorPose.symmetric(
+                            BotEyeSpec(openness: 1.12, widthScale: 1.06, roundness: 0.56),
+                            lookX: Double(target.x),
+                            lookY: Double(target.y),
+                            tilt: Double(target.x) * 4.5,
+                            bounceY: -0.9
+                        )
+                        withAnimation(Self.bouncySpring) { pose = curious }
+                        try? await Task.sleep(for: .milliseconds(260))
+                        guard canContinueIdle, !playingReaction else { continue }
+                        withAnimation(Self.morphSpring) {
+                            pose = BotVisorPose(lookX: Double(target.x), lookY: Double(target.y), tilt: Double(target.x) * 3.4)
+                        }
+                    }
+                    continue
+                }
+                if clock.now >= nextChatter {
+                    nextChatter = clock.now + .seconds(Double.random(in: 22...38))
+                    playState.onRequestIdleChatter?()
+                    continue
+                }
                 await runIdleExpression(idleExpressions.next())
             }
         }
 
         guard canContinueIdle else { return }
         sleeping = true
+        playState.sleeping = true
         applyPose(.pausedSleep, animation: Self.gentleSpring)
+
+        // Even when napping, gently breathe/twitch occasionally so it feels alive.
+        while canContinueIdle, sleeping, !reduceMotion {
+            try? await clock.sleep(for: .seconds(Double.random(in: 12...22)))
+            guard canContinueIdle, sleeping, !playingReaction else { break }
+            withAnimation(.easeInOut(duration: 0.65)) {
+                pose = BotVisorPose.symmetric(
+                    BotEyeSpec(openness: 0.22, widthScale: 1.06, roundness: 0.5),
+                    lookY: 0.22,
+                    tilt: Bool.random() ? 2.4 : -2.4,
+                    bounceY: 0.1
+                )
+            }
+            try? await Task.sleep(for: .milliseconds(720))
+            guard canContinueIdle, sleeping, !playingReaction else { break }
+            withAnimation(Self.gentleSpring) { pose = .pausedSleep }
+        }
+    }
+
+    private func runReaction(_ reaction: MascotReaction) async {
+        sleeping = false
+        playState.sleeping = false
+        playingReaction = true
+        defer { playingReaction = false }
+
+        if reduceMotion {
+            applyPose(.happyGreet(dir: 1), animation: Self.morphSpring)
+            try? await Task.sleep(for: .milliseconds(360))
+            guard !Task.isCancelled else { return }
+            if !hovering, morphPhase == .idle { applyPose(restingPose, animation: Self.gentleSpring) }
+            return
+        }
+
+        switch reaction {
+        case let .dodge(dirX, dirY):
+            let lookBackX = max(-0.9, min(0.9, -dirX * 0.75))
+            let lookBackY = max(-0.5, min(0.5, -dirY * 0.4))
+            let hopTilt = max(-8, min(8, dirX * 7.5))
+            let startled = BotVisorPose.symmetric(
+                BotEyeSpec(openness: 1.24, widthScale: 1.18, roundness: 0.85),
+                lookX: lookBackX,
+                lookY: lookBackY,
+                tilt: hopTilt,
+                bounceY: -1.6
+            )
+            withAnimation(Self.bouncySpring) { pose = startled }
+            try? await Task.sleep(for: .milliseconds(210))
+            guard !Task.isCancelled else { return }
+            let cheeky = BotVisorPose.asymmetric(
+                leftFirst: dirX >= 0,
+                a: BotEyeSpec(openness: 0.82, widthScale: 1.08, arcBend: 0.96),
+                b: BotEyeSpec(openness: 1.08, widthScale: 1.02),
+                lookX: lookBackX * 0.8,
+                lookY: -0.1,
+                tilt: -hopTilt * 0.45,
+                bounceY: -0.7
+            )
+            withAnimation(Self.snappySpring) { pose = cheeky }
+            try? await Task.sleep(for: .milliseconds(520))
+        case .poke:
+            let dir: Double = Bool.random() ? 1 : -1
+            let squish = BotVisorPose.symmetric(
+                BotEyeSpec(openness: 0.36, widthScale: 1.26, roundness: 0.65),
+                lookY: 0.2,
+                tilt: dir * 4.0,
+                bounceY: 1.6
+            )
+            withAnimation(.easeOut(duration: 0.08)) { pose = squish }
+            try? await Task.sleep(for: .milliseconds(85))
+            guard !Task.isCancelled else { return }
+            let springUp = BotVisorPose.symmetric(
+                BotEyeSpec(openness: 1.12, widthScale: 1.22, starPinch: 1.0),
+                lookY: -0.18,
+                tilt: -dir * 4.5,
+                bounceY: -1.7
+            )
+            withAnimation(Self.bouncySpring) { pose = springUp }
+            try? await Task.sleep(for: .milliseconds(260))
+            guard !Task.isCancelled else { return }
+            let giggle = BotVisorPose.symmetric(
+                BotEyeSpec(openness: 0.94, widthScale: 0.90, chevron: 1.0),
+                lookY: -0.12,
+                tilt: dir * 2.5,
+                bounceY: -0.9
+            )
+            withAnimation(Self.snappySpring) { pose = giggle }
+            try? await Task.sleep(for: .milliseconds(480))
+        case .caught:
+            let chev = BotEyeSpec(openness: 0.94, widthScale: 0.90, chevron: 1.0)
+            withAnimation(Self.bouncySpring) { pose = .symmetric(chev, lookY: -0.14, tilt: -3.2, bounceY: -1.3) }
+            try? await Task.sleep(for: .milliseconds(160))
+            guard !Task.isCancelled else { return }
+            withAnimation(Self.bouncySpring) { pose = .symmetric(chev, lookY: -0.06, tilt: 3.2, bounceY: 0.6) }
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
+            withAnimation(Self.snappySpring) { pose = .symmetric(chev, lookY: -0.12, tilt: 0, bounceY: -0.8) }
+            try? await Task.sleep(for: .milliseconds(360))
+        case .wake:
+            let perk = BotVisorPose.symmetric(
+                BotEyeSpec(openness: 1.22, widthScale: 1.12, roundness: 0.72),
+                lookY: -0.18,
+                bounceY: -1.4
+            )
+            withAnimation(Self.bouncySpring) { pose = perk }
+            try? await Task.sleep(for: .milliseconds(240))
+            guard !Task.isCancelled else { return }
+            await performBlink(double: true, restore: .happyGreet(dir: Bool.random() ? 1 : -1))
+            try? await Task.sleep(for: .milliseconds(280))
+        case .chatter:
+            let dir: Double = Bool.random() ? 1 : -1
+            let hop = BotVisorPose.symmetric(
+                BotEyeSpec(openness: 0.88, widthScale: 1.08, arcBend: 0.92),
+                lookX: -0.25,
+                lookY: -0.12,
+                tilt: dir * 3.8,
+                bounceY: -1.3
+            )
+            withAnimation(Self.bouncySpring) { pose = hop }
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            withAnimation(Self.snappySpring) {
+                pose.bounceY = 0.2
+                pose.tilt = -dir * 2.2
+            }
+            try? await Task.sleep(for: .milliseconds(420))
+        }
+
+        guard !Task.isCancelled, !hovering, morphPhase == .idle else { return }
+        if let target = playState.lookTarget {
+            withAnimation(Self.morphSpring) {
+                pose = BotVisorPose(lookX: Double(target.x), lookY: Double(target.y), tilt: Double(target.x) * 3.4)
+            }
+        } else {
+            withAnimation(Self.morphSpring) { pose = restingPose }
+        }
     }
 
     private func pickNextHoverExpression() -> Int {
@@ -341,6 +645,69 @@ struct CompactMascotView: View {
 private struct StandbyCycle: Equatable {
     let available: Bool
     let reduceMotion: Bool
+    let wakeEpoch: Int
+}
+
+struct MascotSpeechBubbleView: View {
+    let text: String
+    let appearance: CaptionAppearance
+    let tailOnRight: Bool
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        let bgColor = appearance.background.color.opacity(reduceTransparency ? 1 : max(0.84, appearance.backgroundOpacity))
+        let textColor = appearance.originalColor.color.opacity(max(0.94, appearance.originalOpacity))
+
+        HStack(spacing: 4) {
+            if !tailOnRight {
+                bubbleDots(bgColor: bgColor)
+            }
+            Text(text)
+                .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                .foregroundStyle(textColor)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(bgColor, in: Capsule(style: .continuous))
+                .overlay {
+                    Capsule(style: .continuous)
+                        .strokeBorder(.white.opacity(contrast == .increased ? 0.65 : 0.16), lineWidth: contrast == .increased ? 1 : 0.75)
+                }
+            if tailOnRight {
+                bubbleDots(bgColor: bgColor)
+            }
+        }
+        .padding(.vertical, 2)
+        .padding(.horizontal, 2)
+        .fixedSize()
+        .accessibilityHidden(true)
+    }
+
+    private func bubbleDots(bgColor: Color) -> some View {
+        HStack(spacing: 2.5) {
+            if tailOnRight {
+                Circle().fill(bgColor).frame(width: 5, height: 5)
+                Circle().fill(bgColor).frame(width: 3, height: 3)
+            } else {
+                Circle().fill(bgColor).frame(width: 3, height: 3)
+                Circle().fill(bgColor).frame(width: 5, height: 5)
+            }
+        }
+        .overlay {
+            HStack(spacing: 2.5) {
+                if tailOnRight {
+                    Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.5).frame(width: 5, height: 5)
+                    Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.5).frame(width: 3, height: 3)
+                } else {
+                    Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.5).frame(width: 3, height: 3)
+                    Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.5).frame(width: 5, height: 5)
+                }
+            }
+        }
+    }
 }
 
 struct MascotIdleExpressions {

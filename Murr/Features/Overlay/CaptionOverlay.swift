@@ -4,9 +4,11 @@ import SwiftUI
 struct CaptionOverlay: View {
     let controller: MurrController
     var morph: OverlayMorphState = OverlayMorphState()
+    var playState: MascotPlayState = MascotPlayState()
     let pin: () -> Void
     let hide: () -> Void
     var setCompact: (Bool) -> Void = { _ in }
+    var onMascotHoverChange: (Bool) -> Void = { _ in }
 
     @State private var hovering = false
     @State private var contentHeight: CGFloat = 0
@@ -87,6 +89,9 @@ struct CaptionOverlay: View {
             }
             hovering = isHovering
             live.setHoldExpanded(!compactDisplayed && isHovering)
+            if compactDisplayed {
+                onMascotHoverChange(isHovering)
+            }
             if !isHovering {
                 if live.userPeekExpanded, live.silentIdle {
                     peekCollapseTask = Task { @MainActor in
@@ -135,7 +140,8 @@ struct CaptionOverlay: View {
             voiceActive: live.voiceActive,
             hovering: hovering && !morph.isCanvasMode,
             visible: live.visible,
-            morphPhase: morph.phase
+            morphPhase: morph.phase,
+            playState: playState
         )
         .overlay(alignment: .topTrailing) {
             Button(action: hide) {

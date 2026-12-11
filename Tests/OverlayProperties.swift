@@ -82,3 +82,84 @@ func savedAudioModeStillDecodesToOneInput(raw: String) throws {
     #expect(mode.usesSystem != mode.usesMicrophone)
     #expect(mode == (raw == "Microphone" ? .microphone : .system))
 }
+
+@Test(arguments: [true, false])
+func mascotQuipsCoverAllLinesWithoutImmediateRepeats(preferChinese: Bool) {
+    var quips = MascotQuips()
+    for kind in MascotQuipKind.allCases {
+        let pool = MascotQuips.lines(for: kind, preferChinese: preferChinese)
+        #expect(!pool.isEmpty)
+        var previous: String?
+        for _ in 0..<4 {
+            let cycle = (0..<pool.count).map { _ in quips.next(for: kind, preferChinese: preferChinese) }
+            #expect(Set(cycle) == Set(pool))
+            if pool.count > 1 {
+                #expect(cycle.first != previous)
+            }
+            previous = cycle.last
+        }
+    }
+}
+
+@Test(arguments: Array(0..<96))
+func mascotDodgeStaysInsideVisibleFrameAndEscapesCorner(seed: Int) {
+    var random = SeededValues(seed)
+    let visible = NSRect(
+        x: Int.random(in: -1440...400, using: &random),
+        y: Int.random(in: -200...200, using: &random),
+        width: Int.random(in: 640...2560, using: &random),
+        height: Int.random(in: 480...1440, using: &random)
+    )
+    let size = NSSize(width: 58, height: 30)
+    // Test both top-right corner (home position) and random interior positions.
+    let origin: NSPoint
+    if seed % 3 == 0 {
+        origin = NSPoint(x: visible.maxX - size.width - 16, y: visible.maxY - size.height - 12)
+    } else {
+        origin = NSPoint(
+            x: Int.random(in: Int(visible.minX + 16)...Int(visible.maxX - size.width - 16), using: &random),
+            y: Int.random(in: Int(visible.minY + 16)...Int(visible.maxY - size.height - 16), using: &random)
+        )
+    }
+    let mascot = NSRect(origin: origin, size: size)
+    let cursor = NSPoint(
+        x: mascot.midX + CGFloat(Int.random(in: -45...45, using: &random)),
+        y: mascot.midY + CGFloat(Int.random(in: -35...35, using: &random))
+    )
+    let target = MascotDodgePlanner.targetOrigin(
+        for: mascot,
+        awayFrom: cursor,
+        within: visible,
+        distance: 92,
+        angleJitter: CGFloat(Int.random(in: -40...40, using: &random)) / 100
+    )
+    let moved = NSRect(origin: target, size: size)
+    #expect(visible.contains(moved))
+    #expect(hypot(target.x - origin.x, target.y - origin.y) >= 35)
+}
+
+@Test(arguments: Array(0..<64))
+func mascotSpeechBubbleFitsVisibleFrameAndFlipsNearLeftEdge(seed: Int) {
+    var random = SeededValues(seed)
+    let visible = NSRect(x: 0, y: 0, width: 1280, height: 800)
+    let bubbleSize = NSSize(width: Int.random(in: 68...150, using: &random), height: 28)
+    let nearLeft = seed % 2 == 0
+    let mascotX: CGFloat = nearLeft
+        ? CGFloat(Int.random(in: 16...48, using: &random))
+        : CGFloat(Int.random(in: 400...1200, using: &random))
+    let mascot = NSRect(
+        x: mascotX,
+        y: CGFloat(Int.random(in: 20...740, using: &random)),
+        width: 58,
+        height: 30
+    )
+    let layout = MascotBubbleLayout.frame(for: bubbleSize, beside: mascot, within: visible)
+    #expect(visible.contains(layout.frame))
+    if nearLeft {
+        #expect(!layout.tailOnRight)
+        #expect(layout.frame.minX >= mascot.maxX)
+    } else {
+        #expect(layout.tailOnRight)
+        #expect(layout.frame.maxX <= mascot.minX)
+    }
+}
