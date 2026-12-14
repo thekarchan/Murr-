@@ -57,8 +57,9 @@ struct MascotQuips: Sendable {
     private var decks: [MascotQuipKind: [String]] = [:]
     private var previous: [MascotQuipKind: String] = [:]
 
-    static func lines(for kind: MascotQuipKind, preferChinese: Bool) -> [String] {
-        if preferChinese {
+    static func lines(for kind: MascotQuipKind, language: String) -> [String] {
+        switch language {
+        case "zh-CN":
             switch kind {
             case .dodge:
                 return ["抓不到我~", "溜了溜了!", "嘿咻，躲开!", "别戳啦~", "差点被抓到!", "略略略~", "煤球闪现!", "在这边哦~"]
@@ -71,7 +72,151 @@ struct MascotQuips: Sendable {
             case .wake:
                 return ["唔！我没睡着!", "精神着呢!", "来啦来啦!", "被你吵醒啦~"]
             }
-        } else {
+        case "zh-TW":
+            switch kind {
+            case .dodge: return ["抓不到我啦", "溜囉"]
+            case .poke: return ["好癢喔", "被抓到了"]
+            case .hover: return ["找我玩嗎？", "我在喔"]
+            case .idle: return ["好安靜喔", "今天聽什麼？"]
+            case .wake: return ["我醒了", "我才沒睡呢"]
+            }
+        case "yue-HK":
+            switch kind {
+            case .dodge: return ["捉我唔到啦", "閃先喇"]
+            case .poke: return ["好痕呀", "畀你捉到添"]
+            case .hover: return ["搵我玩呀？", "我喺度呀"]
+            case .idle: return ["好靜喎", "今日聽咩呀？"]
+            case .wake: return ["我醒咗喇", "我冇瞓呀"]
+            }
+        case "ja-JP":
+            switch kind {
+            case .dodge: return ["こっちだよ！", "ひょいっ！"]
+            case .poke: return ["くすぐったい！", "つかまった！"]
+            case .hover: return ["遊ぶ？", "やっほー！"]
+            case .idle: return ["静かだね", "何を聴く？"]
+            case .wake: return ["起きたよ！", "寝てないよ！"]
+            }
+        case "ko-KR":
+            switch kind {
+            case .dodge: return ["여기지롱!", "쏙!"]
+            case .poke: return ["간지러워!", "잡혔다!"]
+            case .hover: return ["같이 놀까?", "안녕!"]
+            case .idle: return ["조용하네", "뭐 들을까?"]
+            case .wake: return ["일어났어!", "안 잤어!"]
+            }
+        case "fr-FR":
+            switch kind {
+            case .dodge: return ["Raté !", "Par ici !"]
+            case .poke: return ["Ça chatouille !", "Tu m’as eu !"]
+            case .hover: return ["On joue ?", "Coucou !"]
+            case .idle: return ["Quel calme…", "On écoute quoi ?"]
+            case .wake: return ["Debout !", "Je dormais pas !"]
+            }
+        case "de-DE":
+            switch kind {
+            case .dodge: return ["Daneben!", "Hier drüben!"]
+            case .poke: return ["Das kitzelt!", "Erwischt!"]
+            case .hover: return ["Spielen wir?", "Hallo!"]
+            case .idle: return ["So still hier…", "Was hören wir?"]
+            case .wake: return ["Bin wach!", "Hab gar nicht geschlafen!"]
+            }
+        case "es-ES":
+            switch kind {
+            case .dodge: return ["¡Fallaste!", "¡Por aquí!"]
+            case .poke: return ["¡Qué cosquillas!", "¡Me atrapaste!"]
+            case .hover: return ["¿Jugamos?", "¡Hola!"]
+            case .idle: return ["Qué silencio…", "¿Qué escuchamos?"]
+            case .wake: return ["¡Ya desperté!", "¡No dormía!"]
+            }
+        case "it-IT":
+            switch kind {
+            case .dodge: return ["Mancato!", "Di qua!"]
+            case .poke: return ["Che solletico!", "Mi hai preso!"]
+            case .hover: return ["Giochiamo?", "Ciao!"]
+            case .idle: return ["Che silenzio…", "Cosa ascoltiamo?"]
+            case .wake: return ["Sono sveglio!", "Non dormivo!"]
+            }
+        case "pt-BR":
+            switch kind {
+            case .dodge: return ["Errou!", "Por aqui!"]
+            case .poke: return ["Que cócegas!", "Me pegou!"]
+            case .hover: return ["Vamos brincar?", "Oi!"]
+            case .idle: return ["Que silêncio…", "Vamos ouvir o quê?"]
+            case .wake: return ["Acordei!", "Nem dormi!"]
+            }
+        case "ru-RU":
+            switch kind {
+            case .dodge: return ["Мимо!", "Я тут!"]
+            case .poke: return ["Щекотно!", "Попался!"]
+            case .hover: return ["Поиграем?", "Привет!"]
+            case .idle: return ["Как тихо…", "Что послушаем?"]
+            case .wake: return ["Я проснулся!", "Я не спал!"]
+            }
+        case "ar-SA":
+            switch kind {
+            case .dodge: return ["لم تمسكني!", "أنا هنا!"]
+            case .poke: return ["هذه دغدغة!", "أمسكت بي!"]
+            case .hover: return ["هل نلعب؟", "مرحبًا!"]
+            case .idle: return ["ما أهدأ المكان!", "ماذا نسمع؟"]
+            case .wake: return ["استيقظت!", "لم أكن نائمًا!"]
+            }
+        case "hi-IN":
+            switch kind {
+            case .dodge: return ["चूक गए!", "इधर हूँ!"]
+            case .poke: return ["गुदगुदी हो रही है!", "पकड़ लिया!"]
+            case .hover: return ["खेलें?", "नमस्ते!"]
+            case .idle: return ["कितनी शांति है…", "क्या सुनें?"]
+            case .wake: return ["जाग गया!", "मैं सो नहीं रहा था!"]
+            }
+        case "nl-NL":
+            switch kind {
+            case .dodge: return ["Mis!", "Hierzo!"]
+            case .poke: return ["Dat kriebelt!", "Je hebt me!"]
+            case .hover: return ["Spelen?", "Hoi!"]
+            case .idle: return ["Zo stil hier…", "Wat luisteren we?"]
+            case .wake: return ["Ik ben wakker!", "Ik sliep niet!"]
+            }
+        case "pl-PL":
+            switch kind {
+            case .dodge: return ["Pudło!", "Tutaj!"]
+            case .poke: return ["To łaskocze!", "Masz mnie!"]
+            case .hover: return ["Pobawimy się?", "Cześć!"]
+            case .idle: return ["Ale cicho…", "Czego posłuchamy?"]
+            case .wake: return ["Już wstałem!", "Nie spałem!"]
+            }
+        case "tr-TR":
+            switch kind {
+            case .dodge: return ["Iskaladın!", "Buradayım!"]
+            case .poke: return ["Gıdıklanıyorum!", "Yakaladın!"]
+            case .hover: return ["Oynayalım mı?", "Selam!"]
+            case .idle: return ["Çok sessiz…", "Ne dinleyelim?"]
+            case .wake: return ["Uyandım!", "Uyumuyordum!"]
+            }
+        case "id-ID":
+            switch kind {
+            case .dodge: return ["Meleset!", "Di sini!"]
+            case .poke: return ["Geli!", "Ketangkap!"]
+            case .hover: return ["Mau main?", "Hai!"]
+            case .idle: return ["Sepi sekali…", "Dengar apa, ya?"]
+            case .wake: return ["Aku bangun!", "Aku nggak tidur!"]
+            }
+        case "vi-VN":
+            switch kind {
+            case .dodge: return ["Trượt rồi!", "Bên này!"]
+            case .poke: return ["Nhột quá!", "Bị bắt rồi!"]
+            case .hover: return ["Chơi không?", "Chào bạn!"]
+            case .idle: return ["Yên tĩnh quá…", "Nghe gì nhỉ?"]
+            case .wake: return ["Dậy rồi!", "Có ngủ đâu!"]
+            }
+        case "th-TH":
+            switch kind {
+            case .dodge: return ["พลาดแล้ว!", "ทางนี้!"]
+            case .poke: return ["จั๊กจี้!", "โดนจับแล้ว!"]
+            case .hover: return ["เล่นกันไหม?", "สวัสดี!"]
+            case .idle: return ["เงียบจัง…", "ฟังอะไรดี?"]
+            case .wake: return ["ตื่นแล้ว!", "ไม่ได้หลับนะ!"]
+            }
+        default:
             switch kind {
             case .dodge:
                 return ["Too slow~", "Catch me!", "Nope, over here!", "Whoosh!", "Missed me~", "Hehe, nope!", "Boing!"]
@@ -87,8 +232,8 @@ struct MascotQuips: Sendable {
         }
     }
 
-    mutating func next(for kind: MascotQuipKind, preferChinese: Bool) -> String {
-        let pool = Self.lines(for: kind, preferChinese: preferChinese)
+    mutating func next(for kind: MascotQuipKind, language: String) -> String {
+        let pool = Self.lines(for: kind, language: language)
         guard !pool.isEmpty else { return "" }
         var deck = decks[kind] ?? []
         if deck.isEmpty || !deck.allSatisfy(pool.contains) {

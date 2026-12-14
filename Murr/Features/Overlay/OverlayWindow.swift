@@ -478,11 +478,6 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
             && !controller.live.voiceActive && !controller.live.playbackActive
     }
 
-    private var preferChineseQuips: Bool {
-        Locale.preferredLanguages.first?.hasPrefix("zh") == true
-            || controller.preferences.targetLanguage.hasPrefix("zh")
-    }
-
     private func syncStandbyMonitors() {
         if visible && isCompact && !isMorphing {
             startStandbyInteractionMonitors()
@@ -646,7 +641,7 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
 
     private func showSpeech(kind: MascotQuipKind, duration: Double, anchorFrame: NSRect? = nil) {
         guard canPlayStandby, let panel = window as? FloatingCaptionPanel, panel.isVisible else { return }
-        let line = quips.next(for: kind, preferChinese: preferChineseQuips)
+        let line = quips.next(for: kind, language: controller.preferences.targetLanguage)
         guard !line.isEmpty else { return }
         let mascotRect = anchorFrame ?? panel.frame
         let visibleFrame = (panel.screen ?? NSScreen.main)?.visibleFrame

@@ -83,15 +83,15 @@ func savedAudioModeStillDecodesToOneInput(raw: String) throws {
     #expect(mode == (raw == "Microphone" ? .microphone : .system))
 }
 
-@Test(arguments: [true, false])
-func mascotQuipsCoverAllLinesWithoutImmediateRepeats(preferChinese: Bool) {
+@Test(arguments: LanguageChoice.common)
+func mascotQuipsCoverAllLinesWithoutImmediateRepeats(language: String) {
     var quips = MascotQuips()
     for kind in MascotQuipKind.allCases {
-        let pool = MascotQuips.lines(for: kind, preferChinese: preferChinese)
+        let pool = MascotQuips.lines(for: kind, language: language)
         #expect(!pool.isEmpty)
         var previous: String?
         for _ in 0..<4 {
-            let cycle = (0..<pool.count).map { _ in quips.next(for: kind, preferChinese: preferChinese) }
+            let cycle = (0..<pool.count).map { _ in quips.next(for: kind, language: language) }
             #expect(Set(cycle) == Set(pool))
             if pool.count > 1 {
                 #expect(cycle.first != previous)
@@ -161,5 +161,18 @@ func mascotSpeechBubbleFitsVisibleFrameAndFlipsNearLeftEdge(seed: Int) {
     } else {
         #expect(layout.tailOnRight)
         #expect(layout.frame.maxX <= mascot.minX)
+    }
+}
+
+@Test
+func mascotQuipsFollowTargetLanguage() {
+    var quips = MascotQuips()
+    for kind in MascotQuipKind.allCases {
+        let pools = LanguageChoice.common.map { MascotQuips.lines(for: kind, language: $0) }
+        #expect(Set(pools).count == LanguageChoice.common.count)
+        for language in LanguageChoice.common {
+            let line = quips.next(for: kind, language: language)
+            #expect(MascotQuips.lines(for: kind, language: language).contains(line))
+        }
     }
 }
