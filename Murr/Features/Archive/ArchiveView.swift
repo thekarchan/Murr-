@@ -21,15 +21,10 @@ struct ArchiveView: View {
         NavigationSplitView {
             List(selection: $selected) {
                 ForEach(groupedDays) { day in
-                    Section(day.date.formatted(date: .abbreviated, time: .omitted)) {
+                    Section(dayLabel(day.date)) {
                         ForEach(day.sessions) { session in
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(session.title).lineLimit(1)
-                                Text(session.started, format: .dateTime.hour().minute())
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                            .padding(.vertical, 3)
-                            .tag(session.id)
+                            SessionRow(session: session, live: session.id == controller.currentArchiveID)
+                                .tag(session.id)
                             .contextMenu { sessionActions(session) }
                         }
                     }
@@ -42,12 +37,14 @@ struct ArchiveView: View {
             Group {
                 if let entry {
                     transcript(entry)
+                        .navigationTitle(entry.title)
+                        .navigationSubtitle(subtitle(entry))
                 } else {
                     ContentUnavailableView(search.isEmpty ? "No Archive Selected" : "No Matching Archive",
                                            systemImage: search.isEmpty ? "text.bubble" : "magnifyingglass")
+                        .navigationTitle("Archives")
                 }
             }
-            .navigationTitle("Archives")
         }
         .frame(minWidth: 680, minHeight: 430)
         .toolbar {
@@ -103,50 +100,49 @@ struct ArchiveView: View {
         } message: { Text(failure ?? "") }
     }
 
-    private func transcript(_ entry: ArchiveEntry) -> some View {
-        List {
-            Section {
-                ForEach(captions) { caption in
-                    HStack(alignment: .top, spacing: 14) {
-                        Text(TranscriptFile.timestamp(caption.start))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .frame(width: 91, alignment: .leading)
-                            .padding(.top, 2)
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(caption.original).textSelection(.enabled)
-                            if caption.recoveredDraft == true {
-                                Label("Recovered Draft", systemImage: "arrow.counterclockwise")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            if let translation = caption.translation {
-                                Text(translation).foregroundStyle(.secondary).textSelection(.enabled)
-                            }
-                        }
-                        Spacer(minLength: 0)
-                        Button { editing = caption } label: { Image(systemName: "pencil") }
-                            .buttonStyle(.borderless)
-                            .help("Edit Caption")
-                            .accessibilityLabel("Edit Caption")
-                    }
-                    .padding(.vertical, 6)
-                    .contextMenu {
-                        Button("Edit Caption") { editing = caption }
-                        Button("Copy Original") { copy(caption.original) }
-                        if let translation = caption.translation { Button("Copy Translation") { copy(translation) } }
-                    }
-                }
-            } header: {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(entry.title).font(.title2.weight(.semibold)).textCase(nil)
-                    Text(entry.started.formatted(date: .long, time: .shortened) + "  ·  " + entry.source)
-                        .font(.callout).foregroundStyle(.secondary).textCase(nil)
-                }
-                .padding(.vertical, 12)
-            }
+    private func dayLabel(_ date: Date) -> String {
+        let calendar = Calendar.current
+        if calendar.isDateInToday(date) { return String(localized: "Today") }
+        if calendar.isDateInYesterday(date) { return String(localized: "Yesterday") }
+        if calendar.isDate(date, equalTo: .now, toGranularity: .year) {
+            return date.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day())
         }
-        .listStyle(.inset)
+        return date.formatted(date: .abbreviated, time: .omitted)
+    }
+
+    private func subtitle(_ entry: ArchiveEntry) -> String {
+        var parts = [entry.started.formatted(date: .abbreviated, time: .shortened)]
+        if entry.title != entry.source { parts.append(entry.source) }
+        if let duration = SessionRow.duration(entry) { parts.append(duration) }
+        return parts.joined(separator: " · ")
+    }
+
+    @ViewBuilder private func transcript(_ entry: ArchiveEntry) -> some View {
+        if captions.isEmpty {
+            ContentUnavailableView("No Captions", systemImage: "text.bubble",
+                                   description: Text("Nothing was transcribed in this session."))
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(captions) { caption in
+                        CaptionRow(caption: caption, hoursWide: (captions.last?.start ?? 0) >= 3600) {
+                            editing = caption
+                        }
+                        .contextMenu {
+                            Button("Edit Caption") { editing = caption }
+                            Button("Copy Original") { copy(caption.original) }
+                            if let translation = caption.translation { Button("Copy Translation") { copy(translation) } }
+                        }
+                    }
+                }
+                .frame(maxWidth: 760, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+                .frame(maxWidth: .infinity)
+            }
+            .background(Color(nsColor: .textBackgroundColor))
+            .id(entry.id)
+        }
     }
 
     @ViewBuilder private func sessionActions(_ session: ArchiveEntry) -> some View {
@@ -227,6 +223,111 @@ struct ArchiveView: View {
 
     private func present<T>(_ binding: Binding<T?>) -> Binding<Bool> {
         Binding(get: { binding.wrappedValue != nil }, set: { if !$0 { binding.wrappedValue = nil } })
+    }
+}
+
+private struct SessionRow: View {
+    let session: ArchiveEntry
+    let live: Bool
+
+    /// Untitled sessions are named after their source, so lead with the time instead of
+    /// repeating "System Audio" on every row.
+    private var untitled: Bool { session.title == session.source }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Group {
+                if untitled {
+                    Text(session.started, format: .dateTime.hour().minute()).monospacedDigit()
+                } else {
+                    Text(session.title)
+                }
+            }
+            .lineLimit(1)
+            HStack(spacing: 4) {
+                if live {
+                    Circle().fill(.red).frame(width: 6, height: 6)
+                    Text("Recording")
+                } else {
+                    Text(details)
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var details: String {
+        var parts: [String] = []
+        parts.append(untitled ? session.source : session.started.formatted(.dateTime.hour().minute()))
+        if let duration = Self.duration(session) { parts.append(duration) }
+        return parts.joined(separator: " · ")
+    }
+
+    static func duration(_ session: ArchiveEntry) -> String? {
+        guard let ended = session.ended else { return nil }
+        let seconds = ended.timeIntervalSince(session.started)
+        guard seconds >= 1 else { return nil }
+        let formatter = DateComponentsFormatter()
+        formatter.unitsStyle = .abbreviated
+        formatter.allowedUnits = seconds >= 3600 ? [.hour, .minute] : seconds >= 60 ? [.minute] : [.second]
+        return formatter.string(from: seconds)
+    }
+}
+
+private struct CaptionRow: View {
+    let caption: Caption
+    let hoursWide: Bool
+    let edit: () -> Void
+    @State private var hovering = false
+
+    private var time: String {
+        let total = Int(max(0, caption.start.isFinite ? caption.start : 0))
+        let h = total / 3600, m = total / 60 % 60, s = total % 60
+        return hoursWide ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%02d:%02d", m, s)
+    }
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 14) {
+            Text(time)
+                .font(.callout.monospacedDigit())
+                .foregroundStyle(.tertiary)
+                .frame(width: hoursWide ? 60 : 42, alignment: .trailing)
+                .help(TranscriptFile.timestamp(caption.start))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(caption.original)
+                    .font(.body)
+                    .lineSpacing(2)
+                    .textSelection(.enabled)
+                if let translation = caption.translation, !translation.isEmpty {
+                    Text(translation)
+                        .font(.body)
+                        .lineSpacing(2)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+                if caption.recoveredDraft == true {
+                    Label("Recovered Draft", systemImage: "arrow.counterclockwise")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button(action: edit) { Image(systemName: "pencil") }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .opacity(hovering ? 1 : 0)
+                .help("Edit Caption")
+                .accessibilityLabel("Edit Caption")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(.quaternary.opacity(hovering ? 0.5 : 0), in: .rect(cornerRadius: 6))
+        .contentShape(.rect)
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovering)
     }
 }
 
