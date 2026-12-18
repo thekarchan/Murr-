@@ -48,31 +48,38 @@ void MRRingWrite(MRRing *ring, const AudioBufferList *input, uint64_t time) {
     }
 
     MRSlot *slot = &ring->slots[head];
-    const float *data = first->mData;
+    float *restrict out = slot->samples;
+    const float *restrict data = first->mData;
     if (input->mNumberBuffers == 1 && channels == 1) {
-        memcpy(slot->samples, data, frames * sizeof(float));
+        memcpy(out, data, frames * sizeof(float));
     } else if (input->mNumberBuffers == 1 && channels == 2) {
         for (unsigned frame = 0; frame < frames; frame++) {
-            slot->samples[frame] = 0.5f * (data[frame * 2] + data[frame * 2 + 1]);
+            out[frame] = 0.5f * (data[frame * 2] + data[frame * 2 + 1]);
         }
     } else {
-        memset(slot->samples, 0, frames * sizeof(float));
+        memset(out, 0, frames * sizeof(float));
         unsigned totalChannels = 0;
         for (unsigned buffer = 0; buffer < input->mNumberBuffers; buffer++) {
             const AudioBuffer *channelBuffer = &input->mBuffers[buffer];
             const unsigned count = channelBuffer->mNumberChannels;
-            data = channelBuffer->mData;
-            if (!data || !count || channelBuffer->mDataByteSize / sizeof(float) / count < frames) continue;
-            for (unsigned frame = 0; frame < frames; frame++) {
-                for (unsigned channel = 0; channel < count; channel++) {
-                    slot->samples[frame] += data[frame * count + channel];
+            const float *restrict channelData = channelBuffer->mData;
+            if (!channelData || !count || channelBuffer->mDataByteSize / sizeof(float) / count < frames) continue;
+            if (count == 1) {
+                for (unsigned frame = 0; frame < frames; frame++) out[frame] += channelData[frame];
+            } else {
+                for (unsigned frame = 0; frame < frames; frame++) {
+                    float sum = 0.0f;
+                    for (unsigned channel = 0; channel < count; channel++) {
+                        sum += channelData[frame * count + channel];
+                    }
+                    out[frame] += sum;
                 }
             }
             totalChannels += count;
         }
         if (!totalChannels) return;
         const float gain = 1.0f / totalChannels;
-        for (unsigned frame = 0; frame < frames; frame++) slot->samples[frame] *= gain;
+        for (unsigned frame = 0; frame < frames; frame++) out[frame] *= gain;
     }
 
     slot->time = time;

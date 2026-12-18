@@ -252,13 +252,7 @@ struct CaptionOverlay: View {
                     let grew = newHeight > contentHeight
                     contentHeight = newHeight
                     guard !hovering, grew, newHeight > geometry.size.height else { return }
-                    if reduceMotion {
-                        scroll.scrollTo("latest", anchor: .bottom)
-                    } else {
-                        withAnimation(CaptionMotion.scrollAnimation) {
-                            scroll.scrollTo("latest", anchor: .bottom)
-                        }
-                    }
+                    scrollToLatest(scroll)
                 }
                 .scrollIndicators(.never)
                 .mask {
@@ -278,13 +272,7 @@ struct CaptionOverlay: View {
                 }
                 .onChange(of: scrollTrigger) { _, _ in
                     guard !hovering, contentHeight > geometry.size.height else { return }
-                    if reduceMotion {
-                        scroll.scrollTo("latest", anchor: .bottom)
-                    } else {
-                        withAnimation(CaptionMotion.scrollAnimation) {
-                            scroll.scrollTo("latest", anchor: .bottom)
-                        }
-                    }
+                    scrollToLatest(scroll)
                 }
                 .onChange(of: geometry.size) { _, newSize in
                     guard !hovering, contentHeight > newSize.height else { return }
@@ -292,13 +280,7 @@ struct CaptionOverlay: View {
                 }
                 .onChange(of: hovering) { wasHovering, isHovering in
                     guard wasHovering, !isHovering, contentHeight > geometry.size.height else { return }
-                    if reduceMotion {
-                        scroll.scrollTo("latest", anchor: .bottom)
-                    } else {
-                        withAnimation(CaptionMotion.scrollAnimation) {
-                            scroll.scrollTo("latest", anchor: .bottom)
-                        }
-                    }
+                    scrollToLatest(scroll)
                 }
                 .onAppear {
                     if contentHeight > geometry.size.height {
@@ -360,6 +342,16 @@ struct CaptionOverlay: View {
             }
         }
         .animation(reduceMotion ? nil : .easeOut(duration: live.notice == nil ? 0.15 : 0.18), value: live.notice)
+    }
+
+    private func scrollToLatest(_ scroll: ScrollViewProxy) {
+        if reduceMotion {
+            scroll.scrollTo("latest", anchor: .bottom)
+        } else {
+            withAnimation(CaptionMotion.scrollAnimation) {
+                scroll.scrollTo("latest", anchor: .bottom)
+            }
+        }
     }
 
     private func overlayButton(_ name: String, symbol: String, rotation: Double = 0, control: Control,
@@ -675,24 +667,27 @@ struct CaptionReveal {
     }
 
     func layers(at now: TimeInterval, color: Color, opacity: Double) -> (sharp: AttributedString, soft: AttributedString?) {
+        let settledColor = color.opacity(opacity)
         if now >= endTime {
             var settled = AttributedString(text)
-            settled.foregroundColor = color.opacity(opacity)
+            settled.foregroundColor = settledColor
             return (settled, nil)
         }
 
+        let clearColor = color.opacity(0)
         var sharp = AttributedString()
         var soft = hasBlurTokens ? AttributedString() : nil
         var showsBlur = false
         var settledRun = ""
+        settledRun.reserveCapacity(text.utf8.count)
 
         func flushSettled() {
             guard !settledRun.isEmpty else { return }
             var segment = AttributedString(settledRun)
-            segment.foregroundColor = color.opacity(opacity)
+            segment.foregroundColor = settledColor
             sharp.append(segment)
             if soft != nil {
-                segment.foregroundColor = color.opacity(0)
+                segment.foregroundColor = clearColor
                 soft?.append(segment)
             }
             settledRun.removeAll(keepingCapacity: true)
@@ -754,10 +749,7 @@ private enum CaptionTokenizer {
         }
 
         for ch in text {
-            if isWideScript(ch) {
-                flushBuffer()
-                tokens.append(String(ch))
-            } else if ch.isWhitespace {
+            if CaptionFormatting.isWideCharacter(ch) || ch.isWhitespace {
                 flushBuffer()
                 tokens.append(String(ch))
             } else {
@@ -766,13 +758,5 @@ private enum CaptionTokenizer {
         }
         flushBuffer()
         return tokens
-    }
-
-    private static func isWideScript(_ ch: Character) -> Bool {
-        ch.unicodeScalars.contains { scalar in
-            scalar.properties.isIdeographic
-                || (0x3040...0x30FF).contains(scalar.value)
-                || (0xAC00...0xD7AF).contains(scalar.value)
-        }
     }
 }

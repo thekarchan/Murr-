@@ -146,8 +146,7 @@ enum SpeechRecognizer {
             if value.voiced { tail = holdTail }
             guard tail > 0 else { continue }
             tail -= frame.duration
-            let buffer = try makeBuffer(frame.samples)
-            let converted = try converter.convert(buffer)
+            let converted = try converter.convert(frame.samples)
             guard converted.frameLength > 0 else { continue }
             if lastEnd == nil {
                 try await analyzer.start(inputSequence: input)
@@ -428,28 +427,68 @@ struct PhraseAccumulator {
 }
 
 private final class AnalyzerPCMConverter {
-    private let converter: AVAudioConverter
+    private let inputFormat: AVAudioFormat
+    private let converter: AVAudioConverter?
     private let format: AVAudioFormat
+    private let feed = ConverterFeed()
+    private var scratchInput: AVAudioPCMBuffer?
 
     init(format: AVAudioFormat) throws {
-        guard let input = AVAudioFormat(standardFormatWithSampleRate: Double(AudioFrame.rate), channels: 1),
-              let converter = AVAudioConverter(from: input, to: format) else {
+        guard let input = AVAudioFormat(standardFormatWithSampleRate: Double(AudioFrame.rate), channels: 1) else {
             throw MurrError("Could not configure the Apple Speech audio format.")
         }
-        converter.primeMethod = .none
-        self.converter = converter
+        self.inputFormat = input
         self.format = format
+        if input == format {
+            self.converter = nil
+        } else {
+            guard let converter = AVAudioConverter(from: input, to: format) else {
+                throw MurrError("Could not configure the Apple Speech audio format.")
+            }
+            converter.primeMethod = .none
+            self.converter = converter
+        }
     }
 
-    func convert(_ input: AVAudioPCMBuffer) throws -> AVAudioPCMBuffer {
-        if input.format == format { return input }
-        let capacity = AVAudioFrameCount(ceil(Double(input.frameLength) * format.sampleRate / input.format.sampleRate) + 8)
+    func convert(_ samples: [Float]) throws -> AVAudioPCMBuffer {
+        let count = AVAudioFrameCount(samples.count)
+        guard let converter else {
+            guard let output = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: count),
+                  let target = output.floatChannelData?[0] else {
+                throw MurrError("Could not prepare audio for speech recognition.")
+            }
+            output.frameLength = count
+            samples.withUnsafeBufferPointer { source in
+                if let base = source.baseAddress { target.update(from: base, count: source.count) }
+            }
+            return output
+        }
+
+        let input: AVAudioPCMBuffer
+        if let scratch = scratchInput, scratch.frameCapacity >= count {
+            input = scratch
+        } else {
+            guard let fresh = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: max(count, 2_048)) else {
+                throw MurrError("Could not prepare audio for speech recognition.")
+            }
+            scratchInput = fresh
+            input = fresh
+        }
+        guard let target = input.floatChannelData?[0] else {
+            throw MurrError("Could not prepare audio for speech recognition.")
+        }
+        input.frameLength = count
+        samples.withUnsafeBufferPointer { source in
+            if let base = source.baseAddress { target.update(from: base, count: source.count) }
+        }
+
+        let capacity = AVAudioFrameCount(ceil(Double(count) * format.sampleRate / inputFormat.sampleRate) + 8)
         guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else {
             throw MurrError("Could not allocate the Apple Speech audio buffer.")
         }
-        let feed = ConverterFeed(input)
+        feed.reset(input)
         var error: NSError?
-        let status = converter.convert(to: output, error: &error) { _, state in feed.read(state) }
+        let status = converter.convert(to: output, error: &error) { _, state in self.feed.read(state) }
         if status == .error { throw error ?? MurrError("Could not convert Apple Speech audio.") }
         return output
     }

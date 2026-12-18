@@ -54,182 +54,60 @@ final class MascotPlayState {
 }
 
 struct MascotQuips: Sendable {
+    private struct Pool: Sendable {
+        let dodge, poke, hover, idle, wake: [String]
+        subscript(_ kind: MascotQuipKind) -> [String] {
+            switch kind {
+            case .dodge: dodge
+            case .poke: poke
+            case .hover: hover
+            case .idle: idle
+            case .wake: wake
+            }
+        }
+    }
+
+    private static let defaultPool = Pool(
+        dodge: ["Too slow~", "Catch me!", "Nope, over here!", "Whoosh!", "Missed me~", "Hehe, nope!", "Boing!"],
+        poke: ["Okay, you got me!", "Hehe, tickles!", "Boop!", "I surrender~", "Hey there!", "Squishy!"],
+        hover: ["Peekaboo~", "Ready when you are!", "Wanna play?", "Hi there~", "Hehe~"],
+        idle: ["So quiet here~", "Play something!", "On patrol…", "Just vibing~", "Ears perked!", "Anyone talking?", "Purring along~"],
+        wake: ["I'm awake!", "Wasn't sleeping!", "Up and ready!"]
+    )
+
+    private static let pools: [String: Pool] = [
+        "zh-CN": Pool(
+            dodge: ["抓不到我~", "溜了溜了!", "嘿咻，躲开!", "别戳啦~", "差点被抓到!", "略略略~", "煤球闪现!", "在这边哦~"],
+            poke: ["哎呀被抓到了", "好痒好痒!", "干嘛戳我呀~", "煤球投降!", "嘻嘻，你好呀", "摸摸头~", "别捏扁啦!"],
+            hover: ["看什么看呀~", "随时待命!", "找我玩吗?", "眨眨眼~", "嘻嘻~", "我在哦!"],
+            idle: ["好安静呀~", "放点声音嘛", "煤球巡逻中…", "蹦跶一下!", "竖起耳朵听~", "今天听点啥?", "摸鱼中，勿扰~", "咕噜咕噜~", "有没有人说话呀?", "偷偷看你一眼"],
+            wake: ["唔！我没睡着!", "精神着呢!", "来啦来啦!", "被你吵醒啦~"]
+        ),
+        "zh-TW": Pool(dodge: ["抓不到我啦", "溜囉"], poke: ["好癢喔", "被抓到了"], hover: ["找我玩嗎？", "我在喔"], idle: ["好安靜喔", "今天聽什麼？"], wake: ["我醒了", "我才沒睡呢"]),
+        "yue-HK": Pool(dodge: ["捉我唔到啦", "閃先喇"], poke: ["好痕呀", "畀你捉到添"], hover: ["搵我玩呀？", "我喺度呀"], idle: ["好靜喎", "今日聽咩呀？"], wake: ["我醒咗喇", "我冇瞓呀"]),
+        "ja-JP": Pool(dodge: ["こっちだよ！", "ひょいっ！"], poke: ["くすぐったい！", "つかまった！"], hover: ["遊ぶ？", "やっほー！"], idle: ["静かだね", "何を聴く？"], wake: ["起きたよ！", "寝てないよ！"]),
+        "ko-KR": Pool(dodge: ["여기지롱!", "쏙!"], poke: ["간지러워!", "잡혔다!"], hover: ["같이 놀까?", "안녕!"], idle: ["조용하네", "뭐 들을까?"], wake: ["일어났어!", "안 잤어!"]),
+        "fr-FR": Pool(dodge: ["Raté !", "Par ici !"], poke: ["Ça chatouille !", "Tu m’as eu !"], hover: ["On joue ?", "Coucou !"], idle: ["Quel calme…", "On écoute quoi ?"], wake: ["Debout !", "Je dormais pas !"]),
+        "de-DE": Pool(dodge: ["Daneben!", "Hier drüben!"], poke: ["Das kitzelt!", "Erwischt!"], hover: ["Spielen wir?", "Hallo!"], idle: ["So still hier…", "Was hören wir?"], wake: ["Bin wach!", "Hab gar nicht geschlafen!"]),
+        "es-ES": Pool(dodge: ["¡Fallaste!", "¡Por aquí!"], poke: ["¡Qué cosquillas!", "¡Me atrapaste!"], hover: ["¿Jugamos?", "¡Hola!"], idle: ["Qué silencio…", "¿Qué escuchamos?"], wake: ["¡Ya desperté!", "¡No dormía!"]),
+        "it-IT": Pool(dodge: ["Mancato!", "Di qua!"], poke: ["Che solletico!", "Mi hai preso!"], hover: ["Giochiamo?", "Ciao!"], idle: ["Che silenzio…", "Cosa ascoltiamo?"], wake: ["Sono sveglio!", "Non dormivo!"]),
+        "pt-BR": Pool(dodge: ["Errou!", "Por aqui!"], poke: ["Que cócegas!", "Me pegou!"], hover: ["Vamos brincar?", "Oi!"], idle: ["Que silêncio…", "Vamos ouvir o quê?"], wake: ["Acordei!", "Nem dormi!"]),
+        "ru-RU": Pool(dodge: ["Мимо!", "Я тут!"], poke: ["Щекотно!", "Попался!"], hover: ["Поиграем?", "Привет!"], idle: ["Как тихо…", "Что послушаем?"], wake: ["Я проснулся!", "Я не спал!"]),
+        "ar-SA": Pool(dodge: ["لم تمسكني!", "أنا هنا!"], poke: ["هذه دغدغة!", "أمسكت بي!"], hover: ["هل نلعب؟", "مرحبًا!"], idle: ["ما أهدأ المكان!", "ماذا نسمع؟"], wake: ["استيقظت!", "لم أكن نائمًا!"]),
+        "hi-IN": Pool(dodge: ["चूक गए!", "इधर हूँ!"], poke: ["गुदगुदी हो रही है!", "पकड़ लिया!"], hover: ["खेलें?", "नमस्ते!"], idle: ["कितनी शांति है…", "क्या सुनें?"], wake: ["जाग गया!", "मैं सो नहीं रहा था!"]),
+        "nl-NL": Pool(dodge: ["Mis!", "Hierzo!"], poke: ["Dat kriebelt!", "Je hebt me!"], hover: ["Spelen?", "Hoi!"], idle: ["Zo stil hier…", "Wat luisteren we?"], wake: ["Ik ben wakker!", "Ik sliep niet!"]),
+        "pl-PL": Pool(dodge: ["Pudło!", "Tutaj!"], poke: ["To łaskocze!", "Masz mnie!"], hover: ["Pobawimy się?", "Cześć!"], idle: ["Ale cicho…", "Czego posłuchamy?"], wake: ["Już wstałem!", "Nie spałem!"]),
+        "tr-TR": Pool(dodge: ["Iskaladın!", "Buradayım!"], poke: ["Gıdıklanıyorum!", "Yakaladın!"], hover: ["Oynayalım mı?", "Selam!"], idle: ["Çok sessiz…", "Ne dinleyelim?"], wake: ["Uyandım!", "Uyumuyordum!"]),
+        "id-ID": Pool(dodge: ["Meleset!", "Di sini!"], poke: ["Geli!", "Ketangkap!"], hover: ["Mau main?", "Hai!"], idle: ["Sepi sekali…", "Dengar apa, ya?"], wake: ["Aku bangun!", "Aku nggak tidur!"]),
+        "vi-VN": Pool(dodge: ["Trượt rồi!", "Bên này!"], poke: ["Nhột quá!", "Bị bắt rồi!"], hover: ["Chơi không?", "Chào bạn!"], idle: ["Yên tĩnh quá…", "Nghe gì nhỉ?"], wake: ["Dậy rồi!", "Có ngủ đâu!"]),
+        "th-TH": Pool(dodge: ["พลาดแล้ว!", "ทางนี้!"], poke: ["จั๊กจี้!", "โดนจับแล้ว!"], hover: ["เล่นกันไหม?", "สวัสดี!"], idle: ["เงียบจัง…", "ฟังอะไรดี?"], wake: ["ตื่นแล้ว!", "ไม่ได้หลับนะ!"])
+    ]
+
     private var decks: [MascotQuipKind: [String]] = [:]
     private var previous: [MascotQuipKind: String] = [:]
 
     static func lines(for kind: MascotQuipKind, language: String) -> [String] {
-        switch language {
-        case "zh-CN":
-            switch kind {
-            case .dodge:
-                return ["抓不到我~", "溜了溜了!", "嘿咻，躲开!", "别戳啦~", "差点被抓到!", "略略略~", "煤球闪现!", "在这边哦~"]
-            case .poke:
-                return ["哎呀被抓到了", "好痒好痒!", "干嘛戳我呀~", "煤球投降!", "嘻嘻，你好呀", "摸摸头~", "别捏扁啦!"]
-            case .hover:
-                return ["看什么看呀~", "随时待命!", "找我玩吗?", "眨眨眼~", "嘻嘻~", "我在哦!"]
-            case .idle:
-                return ["好安静呀~", "放点声音嘛", "煤球巡逻中…", "蹦跶一下!", "竖起耳朵听~", "今天听点啥?", "摸鱼中，勿扰~", "咕噜咕噜~", "有没有人说话呀?", "偷偷看你一眼"]
-            case .wake:
-                return ["唔！我没睡着!", "精神着呢!", "来啦来啦!", "被你吵醒啦~"]
-            }
-        case "zh-TW":
-            switch kind {
-            case .dodge: return ["抓不到我啦", "溜囉"]
-            case .poke: return ["好癢喔", "被抓到了"]
-            case .hover: return ["找我玩嗎？", "我在喔"]
-            case .idle: return ["好安靜喔", "今天聽什麼？"]
-            case .wake: return ["我醒了", "我才沒睡呢"]
-            }
-        case "yue-HK":
-            switch kind {
-            case .dodge: return ["捉我唔到啦", "閃先喇"]
-            case .poke: return ["好痕呀", "畀你捉到添"]
-            case .hover: return ["搵我玩呀？", "我喺度呀"]
-            case .idle: return ["好靜喎", "今日聽咩呀？"]
-            case .wake: return ["我醒咗喇", "我冇瞓呀"]
-            }
-        case "ja-JP":
-            switch kind {
-            case .dodge: return ["こっちだよ！", "ひょいっ！"]
-            case .poke: return ["くすぐったい！", "つかまった！"]
-            case .hover: return ["遊ぶ？", "やっほー！"]
-            case .idle: return ["静かだね", "何を聴く？"]
-            case .wake: return ["起きたよ！", "寝てないよ！"]
-            }
-        case "ko-KR":
-            switch kind {
-            case .dodge: return ["여기지롱!", "쏙!"]
-            case .poke: return ["간지러워!", "잡혔다!"]
-            case .hover: return ["같이 놀까?", "안녕!"]
-            case .idle: return ["조용하네", "뭐 들을까?"]
-            case .wake: return ["일어났어!", "안 잤어!"]
-            }
-        case "fr-FR":
-            switch kind {
-            case .dodge: return ["Raté !", "Par ici !"]
-            case .poke: return ["Ça chatouille !", "Tu m’as eu !"]
-            case .hover: return ["On joue ?", "Coucou !"]
-            case .idle: return ["Quel calme…", "On écoute quoi ?"]
-            case .wake: return ["Debout !", "Je dormais pas !"]
-            }
-        case "de-DE":
-            switch kind {
-            case .dodge: return ["Daneben!", "Hier drüben!"]
-            case .poke: return ["Das kitzelt!", "Erwischt!"]
-            case .hover: return ["Spielen wir?", "Hallo!"]
-            case .idle: return ["So still hier…", "Was hören wir?"]
-            case .wake: return ["Bin wach!", "Hab gar nicht geschlafen!"]
-            }
-        case "es-ES":
-            switch kind {
-            case .dodge: return ["¡Fallaste!", "¡Por aquí!"]
-            case .poke: return ["¡Qué cosquillas!", "¡Me atrapaste!"]
-            case .hover: return ["¿Jugamos?", "¡Hola!"]
-            case .idle: return ["Qué silencio…", "¿Qué escuchamos?"]
-            case .wake: return ["¡Ya desperté!", "¡No dormía!"]
-            }
-        case "it-IT":
-            switch kind {
-            case .dodge: return ["Mancato!", "Di qua!"]
-            case .poke: return ["Che solletico!", "Mi hai preso!"]
-            case .hover: return ["Giochiamo?", "Ciao!"]
-            case .idle: return ["Che silenzio…", "Cosa ascoltiamo?"]
-            case .wake: return ["Sono sveglio!", "Non dormivo!"]
-            }
-        case "pt-BR":
-            switch kind {
-            case .dodge: return ["Errou!", "Por aqui!"]
-            case .poke: return ["Que cócegas!", "Me pegou!"]
-            case .hover: return ["Vamos brincar?", "Oi!"]
-            case .idle: return ["Que silêncio…", "Vamos ouvir o quê?"]
-            case .wake: return ["Acordei!", "Nem dormi!"]
-            }
-        case "ru-RU":
-            switch kind {
-            case .dodge: return ["Мимо!", "Я тут!"]
-            case .poke: return ["Щекотно!", "Попался!"]
-            case .hover: return ["Поиграем?", "Привет!"]
-            case .idle: return ["Как тихо…", "Что послушаем?"]
-            case .wake: return ["Я проснулся!", "Я не спал!"]
-            }
-        case "ar-SA":
-            switch kind {
-            case .dodge: return ["لم تمسكني!", "أنا هنا!"]
-            case .poke: return ["هذه دغدغة!", "أمسكت بي!"]
-            case .hover: return ["هل نلعب؟", "مرحبًا!"]
-            case .idle: return ["ما أهدأ المكان!", "ماذا نسمع؟"]
-            case .wake: return ["استيقظت!", "لم أكن نائمًا!"]
-            }
-        case "hi-IN":
-            switch kind {
-            case .dodge: return ["चूक गए!", "इधर हूँ!"]
-            case .poke: return ["गुदगुदी हो रही है!", "पकड़ लिया!"]
-            case .hover: return ["खेलें?", "नमस्ते!"]
-            case .idle: return ["कितनी शांति है…", "क्या सुनें?"]
-            case .wake: return ["जाग गया!", "मैं सो नहीं रहा था!"]
-            }
-        case "nl-NL":
-            switch kind {
-            case .dodge: return ["Mis!", "Hierzo!"]
-            case .poke: return ["Dat kriebelt!", "Je hebt me!"]
-            case .hover: return ["Spelen?", "Hoi!"]
-            case .idle: return ["Zo stil hier…", "Wat luisteren we?"]
-            case .wake: return ["Ik ben wakker!", "Ik sliep niet!"]
-            }
-        case "pl-PL":
-            switch kind {
-            case .dodge: return ["Pudło!", "Tutaj!"]
-            case .poke: return ["To łaskocze!", "Masz mnie!"]
-            case .hover: return ["Pobawimy się?", "Cześć!"]
-            case .idle: return ["Ale cicho…", "Czego posłuchamy?"]
-            case .wake: return ["Już wstałem!", "Nie spałem!"]
-            }
-        case "tr-TR":
-            switch kind {
-            case .dodge: return ["Iskaladın!", "Buradayım!"]
-            case .poke: return ["Gıdıklanıyorum!", "Yakaladın!"]
-            case .hover: return ["Oynayalım mı?", "Selam!"]
-            case .idle: return ["Çok sessiz…", "Ne dinleyelim?"]
-            case .wake: return ["Uyandım!", "Uyumuyordum!"]
-            }
-        case "id-ID":
-            switch kind {
-            case .dodge: return ["Meleset!", "Di sini!"]
-            case .poke: return ["Geli!", "Ketangkap!"]
-            case .hover: return ["Mau main?", "Hai!"]
-            case .idle: return ["Sepi sekali…", "Dengar apa, ya?"]
-            case .wake: return ["Aku bangun!", "Aku nggak tidur!"]
-            }
-        case "vi-VN":
-            switch kind {
-            case .dodge: return ["Trượt rồi!", "Bên này!"]
-            case .poke: return ["Nhột quá!", "Bị bắt rồi!"]
-            case .hover: return ["Chơi không?", "Chào bạn!"]
-            case .idle: return ["Yên tĩnh quá…", "Nghe gì nhỉ?"]
-            case .wake: return ["Dậy rồi!", "Có ngủ đâu!"]
-            }
-        case "th-TH":
-            switch kind {
-            case .dodge: return ["พลาดแล้ว!", "ทางนี้!"]
-            case .poke: return ["จั๊กจี้!", "โดนจับแล้ว!"]
-            case .hover: return ["เล่นกันไหม?", "สวัสดี!"]
-            case .idle: return ["เงียบจัง…", "ฟังอะไรดี?"]
-            case .wake: return ["ตื่นแล้ว!", "ไม่ได้หลับนะ!"]
-            }
-        default:
-            switch kind {
-            case .dodge:
-                return ["Too slow~", "Catch me!", "Nope, over here!", "Whoosh!", "Missed me~", "Hehe, nope!", "Boing!"]
-            case .poke:
-                return ["Okay, you got me!", "Hehe, tickles!", "Boop!", "I surrender~", "Hey there!", "Squishy!"]
-            case .hover:
-                return ["Peekaboo~", "Ready when you are!", "Wanna play?", "Hi there~", "Hehe~"]
-            case .idle:
-                return ["So quiet here~", "Play something!", "On patrol…", "Just vibing~", "Ears perked!", "Anyone talking?", "Purring along~"]
-            case .wake:
-                return ["I'm awake!", "Wasn't sleeping!", "Up and ready!"]
-            }
-        }
+        (pools[language] ?? defaultPool)[kind]
     }
 
     mutating func next(for kind: MascotQuipKind, language: String) -> String {
@@ -832,24 +710,13 @@ struct MascotSpeechBubbleView: View {
     }
 
     private func bubbleDots(bgColor: Color) -> some View {
-        HStack(spacing: 2.5) {
-            if tailOnRight {
-                Circle().fill(bgColor).frame(width: 5, height: 5)
-                Circle().fill(bgColor).frame(width: 3, height: 3)
-            } else {
-                Circle().fill(bgColor).frame(width: 3, height: 3)
-                Circle().fill(bgColor).frame(width: 5, height: 5)
-            }
-        }
-        .overlay {
-            HStack(spacing: 2.5) {
-                if tailOnRight {
-                    Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.5).frame(width: 5, height: 5)
-                    Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.5).frame(width: 3, height: 3)
-                } else {
-                    Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.5).frame(width: 3, height: 3)
-                    Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.5).frame(width: 5, height: 5)
-                }
+        let sizes: [CGFloat] = tailOnRight ? [5, 3] : [3, 5]
+        return HStack(spacing: 2.5) {
+            ForEach(sizes, id: \.self) { size in
+                Circle()
+                    .fill(bgColor)
+                    .overlay(Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.5))
+                    .frame(width: size, height: size)
             }
         }
     }

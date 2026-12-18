@@ -280,6 +280,7 @@ private final class AudioDrain: @unchecked Sendable {
     private let input: AVAudioPCMBuffer
     private let converted: AVAudioPCMBuffer?
     private let converter: AVAudioConverter?
+    private let feed = ConverterFeed()
     private let origin: UInt64
     private let track: CaptureTrack
     private let endpoint: UUID
@@ -342,8 +343,8 @@ private final class AudioDrain: @unchecked Sendable {
             if let converter, let converted, let result = converted.floatChannelData?[0] {
                 input.frameLength = frames
                 var error: NSError?
-                let feed = ConverterFeed(input)
-                let status = converter.convert(to: converted, error: &error) { _, state in feed.read(state) }
+                feed.reset(input)
+                let status = converter.convert(to: converted, error: &error) { _, state in self.feed.read(state) }
                 guard status != .error else { dropped = true; continue }
                 samples = Array(UnsafeBufferPointer(start: result, count: Int(converted.frameLength)))
             } else {
@@ -368,7 +369,8 @@ private final class AudioDrain: @unchecked Sendable {
 
 final class ConverterFeed: @unchecked Sendable {
     private var buffer: AVAudioPCMBuffer?
-    init(_ buffer: AVAudioPCMBuffer) { self.buffer = buffer }
+    init(_ buffer: AVAudioPCMBuffer? = nil) { self.buffer = buffer }
+    func reset(_ buffer: AVAudioPCMBuffer) { self.buffer = buffer }
     func read(_ state: UnsafeMutablePointer<AVAudioConverterInputStatus>) -> AVAudioBuffer? {
         let value = buffer
         buffer = nil

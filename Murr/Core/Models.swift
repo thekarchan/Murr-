@@ -309,13 +309,16 @@ enum CaptionFormatting {
         return out
     }
 
+    static func isWideCharacter(_ ch: Character) -> Bool {
+        ch.unicodeScalars.contains { scalar in
+            scalar.properties.isIdeographic || (0x3040...0x30FF).contains(scalar.value) || (0xAC00...0xD7AF).contains(scalar.value)
+        }
+    }
+
     static func visualLength(_ text: String) -> Int {
         var length = 0
         for ch in text {
-            let wide = ch.unicodeScalars.contains { scalar in
-                scalar.properties.isIdeographic || (0x3040...0x30FF).contains(scalar.value) || (0xAC00...0xD7AF).contains(scalar.value)
-            }
-            length += wide ? 2 : 1
+            length += isWideCharacter(ch) ? 2 : 1
         }
         return length
     }

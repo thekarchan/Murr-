@@ -27,6 +27,7 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
     private var quips = MascotQuips()
     private var window: NSWindow?
     private var speechPanel: NSPanel?
+    private var speechHostingView: NSHostingView<MascotSpeechBubbleView>?
     private var speechTailOnRight = true
     private var speechDismissTask: Task<Void, Never>?
     private var mouseMoveGlobalMonitor: Any?
@@ -169,21 +170,13 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
         guard shouldAnimate else {
             isMorphing = false
             morphGeneration &+= 1
-            var tx = Transaction()
-            tx.disablesAnimations = true
-            withTransaction(tx) {
+            withoutAnimation {
                 morphState.isCanvasMode = false
                 morphState.progress = compact ? 1.0 : 0.0
                 morphState.expandedSize = expandedTarget.size
                 morphState.phase = .idle
             }
-            if compact {
-                panel.minSize = Self.compactSize
-                panel.styleMask.remove(.resizable)
-            } else {
-                panel.minSize = Self.expandedMinSize
-                panel.styleMask.insert(.resizable)
-            }
+            configureResizable(panel, compact: compact)
             panel.ignoresMouseEvents = false
             panel.hasShadow = true
             panel.setFrame(target, display: true)
@@ -215,9 +208,7 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
                 height: compactTarget.height
             )
 
-            var tx = Transaction()
-            tx.disablesAnimations = true
-            withTransaction(tx) {
+            withoutAnimation {
                 morphState.expandedSize = expandedTarget.size
                 morphState.expandedLocal = expLocal
                 morphState.compactLocal = cmpLocal
@@ -264,9 +255,7 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
             ? compactFrame(for: expandedFrame, on: panel.screen)
             : clampedExpandedFrame(expandedFrame, on: panel.screen)
 
-        var tx = Transaction()
-        tx.disablesAnimations = true
-        withTransaction(tx) {
+        withoutAnimation {
             morphState.progress = finalCompact ? 1.0 : 0.0
             morphState.expandedSize = expandedFrame.size
             morphState.isCanvasMode = false
@@ -275,12 +264,8 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
             }
         }
 
-        if finalCompact {
-            panel.minSize = Self.compactSize
-            panel.styleMask.remove(.resizable)
-        } else {
-            panel.minSize = Self.expandedMinSize
-            panel.styleMask.insert(.resizable)
+        configureResizable(panel, compact: finalCompact)
+        if !finalCompact {
             expandedFrame = finalFrame
             persistExpandedFrame()
         }
@@ -486,10 +471,26 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
         }
     }
 
+    private func withoutAnimation(_ body: () -> Void) {
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx, body)
+    }
+
+    private func configureResizable(_ panel: FloatingCaptionPanel, compact: Bool) {
+        if compact {
+            panel.minSize = Self.compactSize
+            panel.styleMask.remove(.resizable)
+        } else {
+            panel.minSize = Self.expandedMinSize
+            panel.styleMask.insert(.resizable)
+        }
+    }
+
     private func startStandbyInteractionMonitors() {
         if mouseMoveGlobalMonitor == nil {
             mouseMoveGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
-                Task { @MainActor [weak self] in
+                MainActor.assumeIsolated {
                     self?.handlePointerMoved()
                 }
             }
@@ -528,31 +529,36 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
 
         let cursor = NSEvent.mouseLocation
         let frame = panel.frame
-        let center = NSPoint(x: frame.midX, y: frame.midY)
-        let dx = cursor.x - center.x
-        let dy = cursor.y - center.y
-        let dist = hypot(dx, dy)
+        let dx = cursor.x - frame.midX
+        let dy = cursor.y - frame.midY
+        let distSq = dx * dx + dy * dy
 
-        if playState.sleeping && dist < 165 {
+        if distSq >= 230 * 230 {
+            if playState.lookTarget != nil { playState.lookTarget = nil }
+            return
+        }
+
+        if playState.sleeping && distSq < 165 * 165 {
             playState.noteActivity()
             playState.trigger(.wake)
             showSpeech(kind: .wake, duration: 2.3)
         }
 
-        if dist < 230 {
-            let lookX = max(-1, min(1, dx / 150))
-            let lookY = max(-1, min(1, -dy / 120))
-            let next = CGPoint(x: lookX, y: lookY)
-            if playState.lookTarget == nil
-                || hypot((playState.lookTarget?.x ?? 0) - next.x, (playState.lookTarget?.y ?? 0) - next.y) > 0.04 {
+        let lookX = max(-1, min(1, dx / 150))
+        let lookY = max(-1, min(1, -dy / 120))
+        let next = CGPoint(x: lookX, y: lookY)
+        if let current = playState.lookTarget {
+            let ldx = current.x - next.x
+            let ldy = current.y - next.y
+            if ldx * ldx + ldy * ldy > 0.04 * 0.04 {
                 playState.lookTarget = next
             }
-        } else if playState.lookTarget != nil {
-            playState.lookTarget = nil
+        } else {
+            playState.lookTarget = next
         }
 
-        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-              dist < 56,
+        guard distSq < 56 * 56,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
               now >= dodgeAnimatingUntil,
               NSEvent.pressedMouseButtons == 0,
               NSEvent.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty
@@ -651,21 +657,23 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
         playState.speech = speech
 
         let bubble = ensureSpeechPanel(matching: panel)
-        let hosting = NSHostingView(rootView: MascotSpeechBubbleView(
-            text: line,
-            appearance: controller.preferences.appearance,
-            tailOnRight: true
-        ))
+        let appearance = controller.preferences.appearance
+        let hosting: NSHostingView<MascotSpeechBubbleView>
+        if let existing = speechHostingView {
+            existing.rootView = MascotSpeechBubbleView(text: line, appearance: appearance, tailOnRight: speechTailOnRight)
+            hosting = existing
+        } else {
+            hosting = NSHostingView(rootView: MascotSpeechBubbleView(text: line, appearance: appearance, tailOnRight: true))
+            speechHostingView = hosting
+            bubble.contentView = hosting
+        }
         let measured = hosting.fittingSize
         let layout = MascotBubbleLayout.frame(for: measured, beside: mascotRect, within: visibleFrame)
-        speechTailOnRight = layout.tailOnRight
-        hosting.rootView = MascotSpeechBubbleView(
-            text: line,
-            appearance: controller.preferences.appearance,
-            tailOnRight: layout.tailOnRight
-        )
+        if layout.tailOnRight != speechTailOnRight {
+            speechTailOnRight = layout.tailOnRight
+            hosting.rootView = MascotSpeechBubbleView(text: line, appearance: appearance, tailOnRight: layout.tailOnRight)
+        }
         hosting.frame = NSRect(origin: .zero, size: layout.frame.size)
-        bubble.contentView = hosting
         bubble.setFrame(layout.frame, display: true)
 
         speechDismissTask?.cancel()
@@ -997,6 +1005,7 @@ private final class FloatingCaptionPanel: NSPanel {
     private var compactDragMoved = false
     private var resizeStart: (edge: ResizeEdge, pointer: NSPoint, frame: NSRect)?
     private var showingCustomCursor = false
+    private var activeCustomCursor: NSCursor?
     private var localSpaceDown = false
     private var lastObservedSpace = false
     private var pointerInside = false
@@ -1006,9 +1015,12 @@ private final class FloatingCaptionPanel: NSPanel {
         didSet {
             if isCompactMode {
                 resizeStart = nil
+                stopSpacePolling()
                 if showingCustomCursor {
                     restoreDefaultCursorRects()
                 }
+            } else if pointerInside {
+                startSpacePolling()
             }
         }
     }
@@ -1029,7 +1041,9 @@ private final class FloatingCaptionPanel: NSPanel {
     func mouseEnteredPanel(at windowPoint: NSPoint) {
         pointerInside = true
         installKeyMonitor()
-        startSpacePolling()
+        if !isCompactMode {
+            startSpacePolling()
+        }
         refreshCursor(at: windowPoint)
     }
 
@@ -1132,11 +1146,15 @@ private final class FloatingCaptionPanel: NSPanel {
                 disableCursorRects()
             }
         }
-        cursor.set()
+        if activeCustomCursor !== cursor {
+            activeCustomCursor = cursor
+            cursor.set()
+        }
     }
 
     private func restoreDefaultCursorRects() {
         showingCustomCursor = false
+        activeCustomCursor = nil
         if !areCursorRectsEnabled {
             enableCursorRects()
             resetCursorRects()

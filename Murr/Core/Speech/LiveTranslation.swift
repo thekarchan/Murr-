@@ -248,23 +248,29 @@ actor LiveTranslation {
            let hit = recentCache[TranslationCacheKey(sourceKey: sourceKey, target: target, text: trimmedRaw)] {
             return hit
         }
-        if !cleanedText.isEmpty,
+        if !cleanedText.isEmpty, cleanedText != trimmedRaw,
            let hit = recentCache[TranslationCacheKey(sourceKey: sourceKey, target: target, text: cleanedText)] {
             return hit
         }
         return nil
     }
 
-    private func storeCache(sourceKey: String, target: String, rawText: String, cleanedText: String, translated: String) {
-        for keyText in [rawText, cleanedText] where !keyText.isEmpty {
-            let key = TranslationCacheKey(sourceKey: sourceKey, target: target, text: keyText)
-            if recentCache[key] == nil {
-                recentCacheOrder.append(key)
-                if recentCacheOrder.count > 96 {
-                    recentCache.removeValue(forKey: recentCacheOrder.removeFirst())
-                }
+    private func insertCacheEntry(sourceKey: String, target: String, text: String, translated: String) {
+        guard !text.isEmpty else { return }
+        let key = TranslationCacheKey(sourceKey: sourceKey, target: target, text: text)
+        if recentCache[key] == nil {
+            recentCacheOrder.append(key)
+            if recentCacheOrder.count > 96 {
+                recentCache.removeValue(forKey: recentCacheOrder.removeFirst())
             }
-            recentCache[key] = translated
+        }
+        recentCache[key] = translated
+    }
+
+    private func storeCache(sourceKey: String, target: String, rawText: String, cleanedText: String, translated: String) {
+        insertCacheEntry(sourceKey: sourceKey, target: target, text: rawText, translated: translated)
+        if cleanedText != rawText {
+            insertCacheEntry(sourceKey: sourceKey, target: target, text: cleanedText, translated: translated)
         }
     }
 
