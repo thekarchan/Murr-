@@ -215,6 +215,17 @@ final class LiveCaptions {
         }
     }
 
+    func renameSpeaker(from oldLabel: String, to newLabel: String) {
+        var changed = false
+        for index in retained.indices where retained[index].speaker == oldLabel {
+            retained[index].speaker = newLabel
+            changed = true
+        }
+        if changed, visible {
+            captions = retained
+        }
+    }
+
     private func recordTranslationTiming(for id: UUID, previous: String?, current: String?, now: TimeInterval) {
         guard current?.isEmpty == false else {
             translationTimings[id] = nil

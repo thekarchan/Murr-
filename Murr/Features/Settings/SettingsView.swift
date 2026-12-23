@@ -15,6 +15,8 @@ struct SettingsView: View {
     @State private var devices: [AudioDeviceOption] = []
     @State private var hotKeyEditor: ShortcutAction?
     @State private var shortcutMonitor: Any?
+    @State private var addingSpeaker = false
+    @State private var newSpeakerName = ""
 
     var body: some View {
         let currentSection = section ?? .general
@@ -58,6 +60,25 @@ struct SettingsView: View {
         .alert("Murr Settings", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
             Button("OK", role: .cancel) {}
         } message: { Text(failure ?? "") }
+        .alert("Add Voiceprint", isPresented: $addingSpeaker) {
+            TextField("Name (e.g. Alice)", text: $newSpeakerName)
+            Button("Cancel", role: .cancel) { newSpeakerName = "" }
+            Button("Record") {
+                let name = newSpeakerName.trimmingCharacters(in: .whitespacesAndNewlines)
+                newSpeakerName = ""
+                guard !name.isEmpty else { return }
+                controller.voiceprint.startEnrollment(
+                    name: name,
+                    isMe: name.caseInsensitiveCompare("Me") == .orderedSame,
+                    deviceUID: controller.preferences.microphoneUID,
+                    downloads: controller.modelDownloads,
+                    permissions: controller.permissions
+                )
+            }
+            .disabled(newSpeakerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        } message: {
+            Text("Enter a name, then have this person speak naturally for about 5 seconds. Only a local voiceprint vector is saved.")
+        }
     }
 
     private var general: some View {
@@ -220,13 +241,161 @@ struct SettingsView: View {
                     }
                 }
             }
+            voiceprintSection
         }
         .formStyle(.grouped)
         .onAppear(perform: refreshPermissions)
+        .task { await controller.modelDownloads.refresh() }
         .task {
             for await updated in AudioDevices.inputStream() {
                 devices = updated
             }
+        }
+        .onChange(of: controller.voiceprint.library) { _, _ in
+            controller.refreshActiveVoiceprint()
+        }
+        .onChange(of: controller.modelDownloads.voiceprintInstalled) { _, _ in
+            controller.refreshActiveVoiceprint()
+        }
+        .onChange(of: controller.voiceprint.failure) { _, message in
+            if let message {
+                failure = message
+                controller.voiceprint.failure = nil
+            }
+        }
+    }
+
+    private var voiceprintSection: some View {
+        let voiceprint = controller.voiceprint
+        let downloads = controller.modelDownloads
+        return Section {
+            Toggle("Identify Speakers", isOn: $controller.preferences.voiceprintEnabled)
+            switch voiceprint.state {
+            case .downloadingModel(let targetName):
+                LabeledContent("Downloading Local Model for \(targetName)…") {
+                    voiceprintDownloadControls(downloads: downloads, cancelEnrollment: true)
+                }
+            case .recording(let targetName, let progress, let voiceActive):
+                LabeledContent {
+                    HStack(spacing: 8) {
+                        Image(systemName: voiceActive ? "waveform" : "mic.fill")
+                            .foregroundStyle(voiceActive ? Color.accentColor : Color.secondary)
+                        ProgressView(value: progress)
+                            .frame(width: 96)
+                        Button("Cancel") { voiceprint.cancel() }
+                    }
+                } label: {
+                    Text("Listening for \(targetName)…")
+                    Text("Speak naturally for about 5 seconds.")
+                }
+            case .processing(let targetName):
+                LabeledContent("Extracting Local Voiceprint for \(targetName)…") {
+                    ProgressView().controlSize(.small)
+                }
+            case .idle:
+                LabeledContent {
+                    if downloads.downloadingVoiceprint {
+                        voiceprintDownloadControls(downloads: downloads, cancelEnrollment: false)
+                    } else if downloads.voiceprintInstalled {
+                        Label("Installed", systemImage: "checkmark.circle").foregroundStyle(.secondary)
+                        Button("Delete Model", role: .destructive) {
+                            downloads.deleteVoiceprintModel()
+                        }
+                        .disabled(controller.phase.busy || controller.phase.isListening)
+                    } else {
+                        Button("Download (\(VoiceprintModel.sizeLabel))") {
+                            Task { _ = await downloads.downloadVoiceprint() }
+                        }
+                        .disabled(downloads.isDownloadingAny)
+                    }
+                } label: {
+                    Text("Local Speaker Model")
+                    Text("Distinguishes Speaker 1, Speaker 2, … automatically on this Mac.")
+                }
+
+                ForEach(voiceprint.speakers) { speaker in
+                    LabeledContent {
+                        HStack(spacing: 8) {
+                            Button("Re-record") {
+                                voiceprint.startEnrollment(
+                                    name: speaker.name,
+                                    isMe: speaker.isMe,
+                                    existingID: speaker.id,
+                                    deviceUID: controller.preferences.microphoneUID,
+                                    downloads: downloads,
+                                    permissions: controller.permissions
+                                )
+                            }
+                            .disabled(controller.phase.busy || downloads.isDownloadingAny)
+                            Button("Remove", role: .destructive) {
+                                voiceprint.remove(id: speaker.id)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(SpeakerAppearance.color(for: speaker.name))
+                                .frame(width: 8, height: 8)
+                            Text(speaker.name)
+                        }
+                        Text("Recorded \(speaker.createdAt.formatted(date: .abbreviated, time: .shortened))")
+                    }
+                }
+
+                LabeledContent {
+                    HStack(spacing: 8) {
+                        if !voiceprint.hasMe {
+                            Button("Record My Voice") {
+                                voiceprint.startEnrollment(
+                                    name: "Me",
+                                    isMe: true,
+                                    deviceUID: controller.preferences.microphoneUID,
+                                    downloads: downloads,
+                                    permissions: controller.permissions
+                                )
+                            }
+                            .disabled(controller.phase.busy || downloads.isDownloadingAny)
+                        }
+                        Button("Add Person…") {
+                            newSpeakerName = ""
+                            addingSpeaker = true
+                        }
+                        .disabled(controller.phase.busy || downloads.isDownloadingAny)
+                        if voiceprint.hasEnrolledSpeakers {
+                            Button("Clear All", role: .destructive) {
+                                controller.clearAllVoiceprints()
+                            }
+                        }
+                    }
+                } label: {
+                    Text("Named Voiceprints")
+                    Text(voiceprint.hasEnrolledSpeakers
+                         ? "\(voiceprint.speakers.count) saved locally · Or click any speaker tag in Archives"
+                         : "Tip: Click any Speaker 1 / Speaker 2 tag in Archives to name & remember them")
+                }
+            }
+        } header: {
+            Text("Voiceprints (On-Device)")
+        } footer: {
+            Text("Automatically separates different speakers (Speaker 1, Speaker 2, …) and recognizes enrolled voiceprints by name in both microphone and meeting audio. Stored locally as mathematical vectors only — no audio or voiceprint is ever uploaded, and you can clear any or all data at any time.")
+        }
+    }
+
+    @ViewBuilder
+    private func voiceprintDownloadControls(downloads: ModelDownloads, cancelEnrollment: Bool) -> some View {
+        if downloads.voiceprintProgress > 0 {
+            ProgressView(value: downloads.voiceprintProgress)
+                .frame(width: 80)
+            Text("\(Int((downloads.voiceprintProgress * 100).rounded()))%")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 34, alignment: .trailing)
+        } else {
+            ProgressView().controlSize(.small)
+        }
+        Button("Cancel") {
+            downloads.cancel()
+            if cancelEnrollment { controller.voiceprint.cancel() }
         }
     }
 

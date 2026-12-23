@@ -13,6 +13,7 @@ struct ArchiveView: View {
     @State private var renameTitle = ""
     @State private var deletion: ArchiveEntry?
     @State private var editing: Caption?
+    @State private var claiming: SpeakerClaimRequest?
     @State private var failure: String?
 
     private var entry: ArchiveEntry? { sessions.first { $0.id == selected } }
@@ -77,6 +78,21 @@ struct ArchiveView: View {
                 perform { try await controller.archive.edit(edited) }
             }
         }
+        .sheet(item: $claiming) { request in
+            SpeakerClaimSheet(
+                request: request,
+                enrolledNames: controller.voiceprint.speakers.map(\.name)
+            ) { newName, remember in
+                perform {
+                    try await controller.claimSpeaker(
+                        from: request.speaker,
+                        to: newName,
+                        in: request.sessionID,
+                        rememberVoiceprint: remember
+                    )
+                }
+            }
+        }
         .alert("Rename Archive", isPresented: present($rename)) {
             TextField("Archive name", text: $renameTitle)
             Button("Cancel", role: .cancel) {}
@@ -125,10 +141,16 @@ struct ArchiveView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     ForEach(captions) { caption in
-                        CaptionRow(caption: caption, hoursWide: (captions.last?.start ?? 0) >= 3600) {
-                            editing = caption
-                        }
+                        CaptionRow(
+                            caption: caption,
+                            hoursWide: (captions.last?.start ?? 0) >= 3600,
+                            edit: { editing = caption },
+                            claimSpeaker: { speaker in beginClaim(speaker, in: entry.id) }
+                        )
                         .contextMenu {
+                            if let speaker = caption.speaker, !speaker.isEmpty {
+                                Button("Name “\(speaker)”…") { beginClaim(speaker, in: entry.id) }
+                            }
                             Button("Edit Caption") { editing = caption }
                             Button("Copy Original") { copy(caption.original) }
                             if let translation = caption.translation { Button("Copy Translation") { copy(translation) } }
@@ -151,7 +173,10 @@ struct ArchiveView: View {
             Task {
                 do {
                     let value = try await load(session)
-                    let text = value.captions.map { [$0.original, $0.translation].compactMap { $0 }.joined(separator: "\n") }.joined(separator: "\n\n")
+                    let text = value.captions.map { caption in
+                        let body = [caption.original, caption.translation].compactMap { $0 }.joined(separator: "\n")
+                        return caption.speaker.map { "\($0): \(body)" } ?? body
+                    }.joined(separator: "\n\n")
                     copy(text)
                 } catch { failure = error.localizedDescription }
             }
@@ -221,6 +246,13 @@ struct ArchiveView: View {
         NSPasteboard.general.setString(text, forType: .string)
     }
 
+    private func beginClaim(_ speaker: String, in sessionID: UUID) {
+        Task {
+            let hasEmbeddings = (try? await controller.archive.speakerEmbeddings(label: speaker, in: sessionID).isEmpty) == false
+            claiming = SpeakerClaimRequest(sessionID: sessionID, speaker: speaker, hasVoiceprint: hasEmbeddings)
+        }
+    }
+
     private func present<T>(_ binding: Binding<T?>) -> Binding<Bool> {
         Binding(get: { binding.wrappedValue != nil }, set: { if !$0 { binding.wrappedValue = nil } })
     }
@@ -281,6 +313,7 @@ private struct CaptionRow: View {
     let caption: Caption
     let hoursWide: Bool
     let edit: () -> Void
+    let claimSpeaker: (String) -> Void
     @State private var hovering = false
 
     private var time: String {
@@ -297,6 +330,27 @@ private struct CaptionRow: View {
                 .frame(width: hoursWide ? 60 : 42, alignment: .trailing)
                 .help(TranscriptFile.timestamp(caption.start))
             VStack(alignment: .leading, spacing: 4) {
+                if let speaker = caption.speaker, !speaker.isEmpty {
+                    let tint = SpeakerAppearance.color(for: speaker)
+                    Button {
+                        claimSpeaker(speaker)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(speaker)
+                            if hovering {
+                                Image(systemName: "pencil")
+                                    .font(.system(size: 8, weight: .semibold))
+                            }
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(tint)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(tint.opacity(hovering ? 0.22 : 0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Click to name this speaker and optionally remember their voiceprint")
+                }
                 Text(caption.original)
                     .font(.body)
                     .lineSpacing(2)
@@ -334,6 +388,95 @@ private struct CaptionRow: View {
 private struct SearchRequest: Hashable { let query: String; let revision: Int? }
 private struct DetailRequest: Hashable { let id: UUID?; let revision: Int? }
 
+private struct SpeakerClaimRequest: Identifiable {
+    let id = UUID()
+    let sessionID: UUID
+    let speaker: String
+    let hasVoiceprint: Bool
+}
+
+private struct SpeakerClaimSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let request: SpeakerClaimRequest
+    let enrolledNames: [String]
+    let save: (String, Bool) -> Void
+
+    @State private var name: String
+    @State private var rememberVoiceprint: Bool
+
+    init(request: SpeakerClaimRequest, enrolledNames: [String], save: @escaping (String, Bool) -> Void) {
+        self.request = request
+        self.enrolledNames = enrolledNames
+        self.save = save
+        _name = State(initialValue: request.speaker.hasPrefix("Speaker ") ? "" : request.speaker)
+        _rememberVoiceprint = State(initialValue: request.hasVoiceprint)
+    }
+
+    private var trimmedName: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Name “\(request.speaker)”")
+                .font(.headline)
+
+            if !enrolledNames.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Match existing person")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        ForEach(enrolledNames.prefix(6), id: \.self) { existing in
+                            let tint = SpeakerAppearance.color(for: existing)
+                            let selected = trimmedName.caseInsensitiveCompare(existing) == .orderedSame
+                            Button {
+                                name = existing
+                            } label: {
+                                Text(existing)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(selected ? .white : tint)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(selected ? tint : tint.opacity(0.15), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            TextField("Speaker name (e.g. Me, Alice)", text: $name)
+                .textFieldStyle(.roundedBorder)
+
+            if request.hasVoiceprint {
+                Toggle("Remember voiceprint on this Mac", isOn: $rememberVoiceprint)
+                Text("Renames all “\(request.speaker)” captions in this archive and saves their local voiceprint vector for future sessions. Never uploaded.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("Renames all “\(request.speaker)” captions in this archive.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Save") {
+                    save(trimmedName, request.hasVoiceprint && rememberVoiceprint)
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(trimmedName.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 400)
+    }
+}
+
 private struct CaptionEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State var caption: Caption
@@ -342,6 +485,13 @@ private struct CaptionEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Edit Caption").font(.headline)
+            Text("Speaker").foregroundStyle(.secondary)
+            TextField("Optional speaker name", text: Binding(
+                get: { caption.speaker ?? "" },
+                set: { caption.speaker = $0.isEmpty ? nil : $0 }
+            ))
+            .textFieldStyle(.roundedBorder)
+            .accessibilityLabel("Speaker")
             Text("Original").foregroundStyle(.secondary)
             TextEditor(text: $caption.original).font(.body).frame(height: 90).accessibilityLabel("Original")
             Text("Translation").foregroundStyle(.secondary)
@@ -352,6 +502,8 @@ private struct CaptionEditor: View {
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Save") {
                     var updated = caption
+                    let trimmedSpeaker = caption.speaker?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    updated.speaker = trimmedSpeaker?.isEmpty == false ? trimmedSpeaker : nil
                     updated.original = caption.original.trimmingCharacters(in: .whitespacesAndNewlines)
                     let trimmedTranslation = caption.translation?.trimmingCharacters(in: .whitespacesAndNewlines)
                     updated.translation = trimmedTranslation?.isEmpty == false ? trimmedTranslation : nil

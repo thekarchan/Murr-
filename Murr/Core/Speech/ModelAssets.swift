@@ -14,6 +14,53 @@ actor ModelAssets {
         folder(for: model).appending(path: model.files[0].name)
     }
 
+    static var voiceprintFolder: URL {
+        MurrPaths.models.appending(path: VoiceprintModel.directory, directoryHint: .isDirectory)
+    }
+
+    static var voiceprintModelURL: URL {
+        voiceprintFolder.appending(path: VoiceprintModel.file.name)
+    }
+
+    func voiceprintInstalled() -> Bool {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: Self.voiceprintModelURL.path)
+        return (attributes?[.size] as? NSNumber)?.int64Value == VoiceprintModel.file.bytes
+    }
+
+    func downloadVoiceprint(progress: (@Sendable (Double) -> Void)? = nil) async throws {
+        guard !downloading else { throw MurrError("Another model is already downloading.") }
+        downloading = true
+        defer { downloading = false }
+        let files = FileManager.default
+        let staging = MurrPaths.models.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try files.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: staging) }
+        let file = VoiceprintModel.file
+        let destinationFile = staging.appending(path: file.name)
+        progress?(0)
+        try Task.checkCancellation()
+        let response = try await Self.fetchFile(from: VoiceprintModel.url, to: destinationFile) { written in
+            progress?(min(1, max(0, Double(max(0, written)) / Double(file.bytes))))
+        }
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw MurrError("The model server could not complete the download.")
+        }
+        try verify(destinationFile, expected: file)
+        progress?(1)
+        let destination = Self.voiceprintFolder
+        if files.fileExists(atPath: destination.path) {
+            _ = try files.replaceItemAt(destination, withItemAt: staging)
+        } else {
+            try files.moveItem(at: staging, to: destination)
+        }
+    }
+
+    func deleteVoiceprintModel() throws {
+        if FileManager.default.fileExists(atPath: Self.voiceprintFolder.path) {
+            try FileManager.default.removeItem(at: Self.voiceprintFolder)
+        }
+    }
+
     func installed(_ model: SpeechModel) -> Bool {
         model.files.allSatisfy { file in
             let url = Self.folder(for: model).appending(path: file.name)
@@ -160,10 +207,14 @@ final class ModelDownloads {
     private(set) var installed: Set<SpeechModel> = []
     private(set) var downloading: SpeechModel?
     private(set) var progress = 0.0
+    private(set) var voiceprintInstalled = false
+    private(set) var downloadingVoiceprint = false
+    private(set) var voiceprintProgress = 0.0
     var failure: String?
     @ObservationIgnored private var downloadTask: Task<Void, Never>?
 
     var hasInstalledModel: Bool { !installed.isEmpty }
+    var isDownloadingAny: Bool { downloading != nil || downloadingVoiceprint }
 
     init(assets: ModelAssets) {
         self.assets = assets
@@ -175,10 +226,11 @@ final class ModelDownloads {
             result.insert(model)
         }
         installed = result
+        voiceprintInstalled = await assets.voiceprintInstalled()
     }
 
     func download(_ model: SpeechModel) {
-        guard downloading == nil else { return }
+        guard !isDownloadingAny else { return }
         downloading = model
         progress = 0
         failure = nil
@@ -220,6 +272,61 @@ final class ModelDownloads {
         Task {
             do {
                 try await assets.delete(model)
+                await refresh()
+            } catch {
+                failure = error.localizedDescription
+            }
+        }
+    }
+
+    func downloadVoiceprint() async -> Bool {
+        if await assets.voiceprintInstalled() {
+            voiceprintInstalled = true
+            return true
+        }
+        guard !isDownloadingAny else { return false }
+        downloadingVoiceprint = true
+        voiceprintProgress = 0
+        failure = nil
+        let assets = self.assets
+        let lastReported = OSAllocatedUnfairLock(initialState: -1.0)
+        var succeeded = false
+        let task = Task { [weak self] in
+            do {
+                try await assets.downloadVoiceprint { [weak self] value in
+                    let shouldEmit = lastReported.withLock { last -> Bool in
+                        guard value >= 1.0 || value - last >= 0.005 else { return false }
+                        last = value
+                        return true
+                    }
+                    guard shouldEmit else { return }
+                    Task { @MainActor in
+                        guard let self, self.downloadingVoiceprint else { return }
+                        self.voiceprintProgress = value
+                    }
+                }
+                succeeded = true
+            } catch {
+                if !Task.isCancelled, (error as? URLError)?.code != .cancelled {
+                    self?.failure = error.localizedDescription
+                }
+            }
+            await self?.refresh()
+            self?.downloadingVoiceprint = false
+            self?.voiceprintProgress = 0
+            self?.downloadTask = nil
+        }
+        downloadTask = task
+        await task.value
+        return succeeded && voiceprintInstalled
+    }
+
+    func deleteVoiceprintModel() {
+        guard !downloadingVoiceprint else { return }
+        let assets = self.assets
+        Task {
+            do {
+                try await assets.deleteVoiceprintModel()
                 await refresh()
             } catch {
                 failure = error.localizedDescription

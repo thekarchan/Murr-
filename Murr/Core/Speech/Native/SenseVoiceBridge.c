@@ -91,3 +91,95 @@ void MRVoiceFreeResult(MRVoiceResult result) {
     free(result.text);
     free(result.language);
 }
+
+struct MRSpeakerExtractor {
+    void *library;
+    const SherpaOnnxSpeakerEmbeddingExtractor *extractor;
+    int32_t dim;
+    __typeof__(&SherpaOnnxDestroySpeakerEmbeddingExtractor) destroy;
+    __typeof__(&SherpaOnnxSpeakerEmbeddingExtractorCreateStream) createStream;
+    __typeof__(&SherpaOnnxDestroyOnlineStream) destroyStream;
+    __typeof__(&SherpaOnnxOnlineStreamAcceptWaveform) accept;
+    __typeof__(&SherpaOnnxOnlineStreamInputFinished) finishInput;
+    __typeof__(&SherpaOnnxSpeakerEmbeddingExtractorIsReady) isReady;
+    __typeof__(&SherpaOnnxSpeakerEmbeddingExtractorComputeEmbedding) compute;
+    __typeof__(&SherpaOnnxSpeakerEmbeddingExtractorDestroyEmbedding) destroyEmbedding;
+};
+
+MRSpeakerExtractor *MRSpeakerCreate(const char *libraryPath, const char *model) {
+    void *library = dlopen(libraryPath, RTLD_NOW | RTLD_LOCAL);
+    if (!library) return NULL;
+    MRSpeakerExtractor *speaker = calloc(1, sizeof(MRSpeakerExtractor));
+    if (!speaker) {
+        dlclose(library);
+        return NULL;
+    }
+    speaker->library = library;
+    __typeof__(&SherpaOnnxCreateSpeakerEmbeddingExtractor) create =
+        dlsym(library, "SherpaOnnxCreateSpeakerEmbeddingExtractor");
+    __typeof__(&SherpaOnnxSpeakerEmbeddingExtractorDim) dim =
+        dlsym(library, "SherpaOnnxSpeakerEmbeddingExtractorDim");
+    speaker->destroy = dlsym(library, "SherpaOnnxDestroySpeakerEmbeddingExtractor");
+    speaker->createStream = dlsym(library, "SherpaOnnxSpeakerEmbeddingExtractorCreateStream");
+    speaker->destroyStream = dlsym(library, "SherpaOnnxDestroyOnlineStream");
+    speaker->accept = dlsym(library, "SherpaOnnxOnlineStreamAcceptWaveform");
+    speaker->finishInput = dlsym(library, "SherpaOnnxOnlineStreamInputFinished");
+    speaker->isReady = dlsym(library, "SherpaOnnxSpeakerEmbeddingExtractorIsReady");
+    speaker->compute = dlsym(library, "SherpaOnnxSpeakerEmbeddingExtractorComputeEmbedding");
+    speaker->destroyEmbedding = dlsym(library, "SherpaOnnxSpeakerEmbeddingExtractorDestroyEmbedding");
+    if (!create || !dim || !speaker->destroy || !speaker->createStream || !speaker->destroyStream ||
+        !speaker->accept || !speaker->finishInput || !speaker->isReady || !speaker->compute ||
+        !speaker->destroyEmbedding) {
+        MRSpeakerDestroy(speaker);
+        return NULL;
+    }
+
+    SherpaOnnxSpeakerEmbeddingExtractorConfig config = {0};
+    config.model = model;
+    config.num_threads = 2;
+    config.debug = 0;
+    config.provider = "cpu";
+    speaker->extractor = create(&config);
+    if (!speaker->extractor) {
+        MRSpeakerDestroy(speaker);
+        return NULL;
+    }
+    speaker->dim = dim(speaker->extractor);
+    if (speaker->dim <= 0) {
+        MRSpeakerDestroy(speaker);
+        return NULL;
+    }
+    return speaker;
+}
+
+void MRSpeakerDestroy(MRSpeakerExtractor *extractor) {
+    if (extractor->extractor) extractor->destroy(extractor->extractor);
+    dlclose(extractor->library);
+    free(extractor);
+}
+
+int32_t MRSpeakerDim(MRSpeakerExtractor *extractor) {
+    return extractor->dim;
+}
+
+int32_t MRSpeakerExtract(MRSpeakerExtractor *extractor, const float *samples, int32_t count,
+                         float *outEmbedding, int32_t maxDim) {
+    if (!extractor || !extractor->extractor || !samples || count <= 0 || !outEmbedding || maxDim < extractor->dim) {
+        return 0;
+    }
+    const SherpaOnnxOnlineStream *stream = extractor->createStream(extractor->extractor);
+    if (!stream) return 0;
+    extractor->accept(stream, 16000, samples, count);
+    extractor->finishInput(stream);
+    int32_t written = 0;
+    if (extractor->isReady(extractor->extractor, stream)) {
+        const float *embedding = extractor->compute(extractor->extractor, stream);
+        if (embedding) {
+            memcpy(outEmbedding, embedding, (size_t)extractor->dim * sizeof(float));
+            written = extractor->dim;
+            extractor->destroyEmbedding(embedding);
+        }
+    }
+    extractor->destroyStream(stream);
+    return written;
+}

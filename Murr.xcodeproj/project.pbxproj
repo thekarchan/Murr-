@@ -41,6 +41,7 @@
 		F21B956401BE89341D8D5D08 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = CD2B42BC8561A78CCDF9B7E8 /* Assets.xcassets */; };
 		F3157AB9C870AC6B790092EB /* ModelAssets.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29BCAC4ADC07B75C763D88C0 /* ModelAssets.swift */; };
 		F5B91EC3A451401043F06018 /* SenseVoiceBridge.c in Sources */ = {isa = PBXBuildFile; fileRef = 60A295206D0B1FF233E2CC13 /* SenseVoiceBridge.c */; };
+		D4A1B2C3E4F5061728394A5B /* Voiceprint.swift in Sources */ = {isa = PBXBuildFile; fileRef = D4A1B2C3E4F5061728394A5C /* Voiceprint.swift */; };
 		FBC0F175BC4120FD245026F0 /* ONNX-Runtime-Third-Party-Notices.txt in Resources */ = {isa = PBXBuildFile; fileRef = C2695728F8F028BEC412B830 /* ONNX-Runtime-Third-Party-Notices.txt */; };
 /* End PBXBuildFile section */
 
@@ -79,6 +80,7 @@
 		C2695728F8F028BEC412B830 /* ONNX-Runtime-Third-Party-Notices.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "ONNX-Runtime-Third-Party-Notices.txt"; sourceTree = "<group>"; };
 		CD2B42BC8561A78CCDF9B7E8 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		D3CF210DE309DCB8FFDD236D /* ArchiveStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArchiveStore.swift; sourceTree = "<group>"; };
+		D4A1B2C3E4F5061728394A5C /* Voiceprint.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Voiceprint.swift; sourceTree = "<group>"; };
 		DCA3043E55CCE1DAAACA92D9 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		DE500D6EBB82D7D7CD4968E9 /* SenseVoiceSmall-MODEL-LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "SenseVoiceSmall-MODEL-LICENSE.txt"; sourceTree = "<group>"; };
 		E5A552E03B9CEFA9B6ED12ED /* Sherpa-ONNX-LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "Sherpa-ONNX-LICENSE.txt"; sourceTree = "<group>"; };
@@ -120,6 +122,7 @@
 				29BCAC4ADC07B75C763D88C0 /* ModelAssets.swift */,
 				F1C2AF74AE7F7F767174215F /* SenseVoiceDecoder.swift */,
 				AFB52477F33496BAA08F2998 /* SpeechRecognizer.swift */,
+				D4A1B2C3E4F5061728394A5C /* Voiceprint.swift */,
 				67E0F6D02F010DB3F24CBE55 /* WhisperDecoder.swift */,
 				1DC190BE4A014911F8FF9C3F /* Native */,
 			);
@@ -405,6 +408,7 @@
 				DDC3BF79097F4B07AAAA8B72 /* SettingsView.swift in Sources */,
 				B520001AAD5E2F9FFAAC7139 /* SpeechRecognizer.swift in Sources */,
 				976DCA46CFD0861263A6ABC3 /* TranscriptFile.swift in Sources */,
+				D4A1B2C3E4F5061728394A5B /* Voiceprint.swift in Sources */,
 				715E2C91D3AC9E2F74FDE742 /* WhisperDecoder.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -540,7 +544,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = DU728CVQA2;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 11;
 				ENABLE_HARDENED_RUNTIME = NO;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -550,7 +554,7 @@
 					"@executable_path/../Frameworks",
 				);
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
-				MARKETING_VERSION = 0.1.8;
+				MARKETING_VERSION = 0.1.10;
 				PRODUCT_BUNDLE_IDENTIFIER = org.hellokar.Murr;
 				SDKROOT = macosx;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
@@ -568,7 +572,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = DU728CVQA2;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 11;
 				ENABLE_HARDENED_RUNTIME = NO;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -578,7 +582,7 @@
 					"@executable_path/../Frameworks",
 				);
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
-				MARKETING_VERSION = 0.1.8;
+				MARKETING_VERSION = 0.1.10;
 				PRODUCT_BUNDLE_IDENTIFIER = org.hellokar.Murr;
 				SDKROOT = macosx;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;

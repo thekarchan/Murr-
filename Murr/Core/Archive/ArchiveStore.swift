@@ -23,10 +23,10 @@ actor ArchiveStore {
         try db.transaction {
             try db.execute("""
                 UPDATE captions
-                SET end = ?, original = ?, translation = ?, target = ?
+                SET end = ?, original = ?, translation = ?, target = ?, speaker = ?
                 WHERE id = ?
                 """, [.number(caption.end), .text(caption.original), .optional(caption.translation),
-                      .optional(caption.targetLanguage), .id(caption.id)])
+                      .optional(caption.targetLanguage), .optional(caption.speaker), .id(caption.id)])
             try deleteCoveredCheckpoints(session: session.id, start: caption.start, end: caption.end, in: db)
         }
     }
@@ -99,13 +99,20 @@ actor ArchiveStore {
         var captions: [Caption] = []
         try database().query("""
             SELECT id, start, end, original, language, translation, target,
-                EXISTS (SELECT 1 FROM recovered_captions WHERE caption = captions.id)
+                EXISTS (SELECT 1 FROM recovered_captions WHERE caption = captions.id),
+                speaker
             FROM captions WHERE session = ? ORDER BY start, rowid
             """, [.id(sessionID)]) { row in
                 guard let id = row.uuid(0), let original = row.text(3), let language = row.text(4) else { return }
+                let rawSpeaker = row.text(8)
+                let speaker: String? = switch rawSpeaker {
+                case "me": "Me"
+                case "other": "Other"
+                default: rawSpeaker
+                }
                 captions.append(Caption(id: id, start: row.number(1), end: row.number(2), original: original,
                                         sourceLanguage: language, translation: row.text(5), targetLanguage: row.text(6),
-                                        recoveredDraft: row.number(7) == 1 ? true : nil))
+                                        recoveredDraft: row.number(7) == 1 ? true : nil, speaker: speaker))
             }
         return captions
     }
@@ -121,8 +128,9 @@ actor ArchiveStore {
                 DELETE FROM recovered_captions
                 WHERE caption = ? AND EXISTS (SELECT 1 FROM captions WHERE id = ? AND original != ?)
                 """, [.id(caption.id), .id(caption.id), .text(caption.original)])
-            try db.execute("UPDATE captions SET original = ?, translation = ?, target = ? WHERE id = ?",
-                           [.text(caption.original), .optional(caption.translation), .optional(caption.targetLanguage), .id(caption.id)])
+            try db.execute("UPDATE captions SET original = ?, translation = ?, target = ?, speaker = ? WHERE id = ?",
+                           [.text(caption.original), .optional(caption.translation), .optional(caption.targetLanguage),
+                            .optional(caption.speaker), .id(caption.id)])
         }
     }
 
@@ -139,6 +147,74 @@ actor ArchiveStore {
         }
     }
 
+    func saveSpeakerEmbeddings(_ embeddings: [[Float]], label: String, in session: UUID) throws {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !embeddings.isEmpty else { return }
+        let data = try JSONEncoder().encode(Array(embeddings.suffix(12)))
+        guard let json = String(data: data, encoding: .utf8) else { return }
+        try database().execute("""
+            INSERT INTO session_speakers (session, label, embeddings)
+            VALUES (?, ?, ?)
+            ON CONFLICT(session, label) DO UPDATE SET embeddings = excluded.embeddings
+            """, [.id(session), .text(trimmed), .text(json)])
+    }
+
+    func speakerEmbeddings(label: String, in session: UUID) throws -> [[Float]] {
+        var result: [[Float]] = []
+        try database().query("SELECT embeddings FROM session_speakers WHERE session = ? AND label = ?",
+                             [.id(session), .text(label)]) { row in
+            if let json = row.text(0),
+               let decoded = try? JSONDecoder().decode([[Float]].self, from: Data(json.utf8)) {
+                result = decoded
+            }
+        }
+        return result
+    }
+
+    func renameSpeaker(from oldLabel: String, to newLabel: String, in session: UUID) throws {
+        let oldTrimmed = oldLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newTrimmed = newLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !oldTrimmed.isEmpty, !newTrimmed.isEmpty, oldTrimmed != newTrimmed else { return }
+        let db = try database()
+        try db.transaction {
+            try db.execute("UPDATE captions SET speaker = ? WHERE session = ? AND speaker = ?",
+                           [.text(newTrimmed), .id(session), .text(oldTrimmed)])
+            var oldVectors: [[Float]] = []
+            try db.query("SELECT embeddings FROM session_speakers WHERE session = ? AND label = ?",
+                         [.id(session), .text(oldTrimmed)]) { row in
+                if let json = row.text(0),
+                   let decoded = try? JSONDecoder().decode([[Float]].self, from: Data(json.utf8)) {
+                    oldVectors = decoded
+                }
+            }
+            if !oldVectors.isEmpty {
+                var existingVectors: [[Float]] = []
+                try db.query("SELECT embeddings FROM session_speakers WHERE session = ? AND label = ?",
+                             [.id(session), .text(newTrimmed)]) { row in
+                    if let json = row.text(0),
+                       let decoded = try? JSONDecoder().decode([[Float]].self, from: Data(json.utf8)) {
+                        existingVectors = decoded
+                    }
+                }
+                let merged = Array((existingVectors + oldVectors).suffix(12))
+                if let data = try? JSONEncoder().encode(merged),
+                   let json = String(data: data, encoding: .utf8) {
+                    try db.execute("""
+                        INSERT INTO session_speakers (session, label, embeddings)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(session, label) DO UPDATE SET embeddings = excluded.embeddings
+                        """, [.id(session), .text(newTrimmed), .text(json)])
+                }
+                try db.execute("DELETE FROM session_speakers WHERE session = ? AND label = ?",
+                               [.id(session), .text(oldTrimmed)])
+            }
+        }
+    }
+
+    func clearAllSpeakerEmbeddings() throws {
+        try database().execute("DELETE FROM session_speakers")
+    }
+
     private func database() throws -> Connection {
         if let connection { return connection }
         let db = try Connection(url: url)
@@ -150,7 +226,7 @@ actor ArchiveStore {
             CREATE TABLE IF NOT EXISTS captions (
                 id TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
                 start REAL NOT NULL, end REAL NOT NULL, original TEXT NOT NULL, language TEXT NOT NULL,
-                translation TEXT, target TEXT
+                translation TEXT, target TEXT, speaker TEXT
             );
             CREATE INDEX IF NOT EXISTS caption_session_start ON captions(session, start);
             CREATE TABLE IF NOT EXISTS caption_checkpoints (
@@ -161,7 +237,14 @@ actor ArchiveStore {
             CREATE TABLE IF NOT EXISTS recovered_captions (
                 caption TEXT PRIMARY KEY REFERENCES captions(id) ON DELETE CASCADE
             );
+            CREATE TABLE IF NOT EXISTS session_speakers (
+                session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                label TEXT NOT NULL,
+                embeddings TEXT NOT NULL,
+                PRIMARY KEY (session, label)
+            );
             """)
+        try ensureSpeakerColumn(in: db)
         try db.configureSearch()
         try db.transaction {
             try db.execute("""
@@ -198,12 +281,22 @@ actor ArchiveStore {
     }
 
     private func insertCaption(_ caption: Caption, session: UUID, in db: Connection) throws {
-        try db.execute("INSERT OR IGNORE INTO captions VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        try db.execute("INSERT OR IGNORE INTO captions (id, session, start, end, original, language, translation, target, speaker) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                        [.id(caption.id), .id(session), .number(caption.start), .number(caption.end),
                         .text(caption.original), .text(caption.sourceLanguage), .optional(caption.translation),
-                        .optional(caption.targetLanguage)])
+                        .optional(caption.targetLanguage), .optional(caption.speaker)])
         if caption.recoveredDraft == true {
             try db.execute("INSERT OR IGNORE INTO recovered_captions VALUES (?)", [.id(caption.id)])
+        }
+    }
+
+    private func ensureSpeakerColumn(in db: Connection) throws {
+        var hasSpeaker = false
+        try db.query("PRAGMA table_info(captions)", []) { row in
+            if row.text(1) == "speaker" { hasSpeaker = true }
+        }
+        if !hasSpeaker {
+            try db.execute("ALTER TABLE captions ADD COLUMN speaker TEXT")
         }
     }
 }

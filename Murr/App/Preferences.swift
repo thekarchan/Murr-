@@ -159,12 +159,13 @@ struct Preferences: Codable, Equatable {
     var engine = SpeechEngine.automatic
     var model = SpeechModel.tiny
     var lowLatency = true
+    var voiceprintEnabled = true
     var shortcuts: [ShortcutAction: HotKey] = [:]
 
     private enum CodingKeys: String, CodingKey {
         case mode, microphoneUID, pinned, hideWhenPaused, captionMode, appearance
         case sourceLanguage, targetLanguage, translates, languageNotices
-        case engine, model, lowLatency, shortcuts
+        case engine, model, lowLatency, voiceprintEnabled, shortcuts
     }
 
     init() {}
@@ -184,6 +185,7 @@ struct Preferences: Codable, Equatable {
         engine = (try? container.decodeIfPresent(SpeechEngine.self, forKey: .engine)) ?? .automatic
         model = (try? container.decodeIfPresent(SpeechModel.self, forKey: .model)) ?? .tiny
         lowLatency = (try? container.decodeIfPresent(Bool.self, forKey: .lowLatency)) ?? true
+        voiceprintEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .voiceprintEnabled)) ?? true
         shortcuts = (try? container.decodeIfPresent([ShortcutAction: HotKey].self, forKey: .shortcuts)) ?? [:]
     }
 

@@ -22,6 +22,9 @@ actor CaptionSession {
     private let store: ArchiveStore
     private let translator: LiveTranslation
     private let update: @Sendable (SessionUpdate) async -> Void
+    private var voiceprint: VoiceprintMatcher?
+    private var audioWindow = AudioWindowBuffer()
+    private var savedSpeakerCounts: [UUID: [String: Int]] = [:]
     private var segments: [Segment]
     private var silenceMonitor = VoiceGate()
     private var hasReportedOverflow = false
@@ -34,17 +37,35 @@ actor CaptionSession {
     private var finished = false
 
     init(store: ArchiveStore, translator: LiveTranslation, entry: ArchiveEntry,
+         voiceprint: VoiceprintMatcher? = nil,
          update: @escaping @Sendable (SessionUpdate) async -> Void) {
         self.store = store
         self.translator = translator
+        self.voiceprint = voiceprint
         self.update = update
         self.segments = [Segment(entry: entry, offset: 0)]
+    }
+
+    func setVoiceprint(_ matcher: VoiceprintMatcher?) {
+        voiceprint = matcher
+        if matcher == nil {
+            audioWindow = AudioWindowBuffer()
+        }
+    }
+
+    func renameSpeaker(from oldLabel: String, to newLabel: String, updatedLibrary: VoiceprintLibrary?) {
+        voiceprint?.applySpeakerRename(from: oldLabel, to: newLabel, updatedLibrary: updatedLibrary)
+        if var last = lastCaption, last.display.speaker == oldLabel {
+            last.display.speaker = newLabel
+            lastCaption = last
+        }
     }
 
     func split(_ entry: ArchiveEntry, at offset: Double) async throws {
         guard let previous = segments.last else { return }
         lastCaption = nil
         draftState = (false, nil)
+        voiceprint?.resetSession()
         segments[segments.count - 1].entry.ended = entry.started
         segments.append(Segment(entry: entry, offset: offset))
         try await store.finish(previous.entry.id, at: entry.started)
@@ -90,6 +111,9 @@ actor CaptionSession {
 
     private func feed(_ frame: AudioFrame, to output: AsyncStream<SpeechFrame>.Continuation) async {
         latestTime = max(latestTime, frame.time + frame.duration)
+        if voiceprint != nil {
+            audioWindow.append(start: frame.time, samples: frame.samples)
+        }
         var (voice, changed) = silenceMonitor.process(frame)
         let archive = segments.last(where: { $0.offset <= frame.time })?.entry.id
         let switchedArchive = lastSpeechArchive != nil && lastSpeechArchive != archive
@@ -193,12 +217,25 @@ actor CaptionSession {
                 }
                 return
             }
-            let rawRelative = relativeCaption(caption, in: segment)
+            var rawRelative = relativeCaption(caption, in: segment)
+            var capturedEmbeddings: (label: String, vectors: [[Float]])?
+            if let voiceprint {
+                let pcm = audioWindow.slice(from: caption.start, to: caption.end)
+                if let detected = voiceprint.identify(samples: pcm) {
+                    rawRelative.speaker = detected.label
+                    capturedEmbeddings = (detected.label, detected.clusterEmbeddings)
+                } else if let previous = lastCaption,
+                          previous.segmentID == segment.entry.id,
+                          rawRelative.start - previous.display.end <= 1.5 {
+                    rawRelative.speaker = previous.display.speaker
+                }
+            }
 
             let mergePrevious: (segmentID: UUID, display: Caption, raw: String)?
             if let previous = lastCaption,
                previous.segmentID == segment.entry.id,
                LanguageChoice.base(previous.display.sourceLanguage) == LanguageChoice.base(rawRelative.sourceLanguage),
+               (previous.display.speaker == nil || rawRelative.speaker == nil || previous.display.speaker == rawRelative.speaker),
                rawRelative.start - previous.display.end <= 2.0 {
                 let allowed = priorDraft.hasDraft
                     ? (priorDraft.mergeTargetID == previous.display.id
@@ -215,6 +252,7 @@ actor CaptionSession {
                 display = previous.display
                 display.end = max(previous.display.end, rawRelative.end)
                 display.original = previous.display.original + " " + cleaned
+                if display.speaker == nil { display.speaker = rawRelative.speaker }
                 rawText = previous.raw + " " + rawRelative.original
             } else {
                 display = rawRelative
@@ -236,6 +274,13 @@ actor CaptionSession {
                 try await store.replace(display, in: segment.entry)
             } else {
                 try await store.append(display, to: segment.entry)
+            }
+            if let captured = capturedEmbeddings, !captured.vectors.isEmpty {
+                let previousCount = savedSpeakerCounts[segment.entry.id]?[captured.label] ?? 0
+                if captured.vectors.count > previousCount {
+                    try? await store.saveSpeakerEmbeddings(captured.vectors, label: captured.label, in: segment.entry.id)
+                    savedSpeakerCounts[segment.entry.id, default: [:]][captured.label] = captured.vectors.count
+                }
             }
             if let savedIndex = segments.firstIndex(where: { $0.entry.id == segment.entry.id }),
                segment.entry.ended == nil, let ended = segments[savedIndex].entry.ended {

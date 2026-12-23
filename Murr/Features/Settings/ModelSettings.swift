@@ -124,7 +124,7 @@ struct ModelSettings: View {
                 Button("Delete", role: .destructive) { downloads.delete(model) }
                     .disabled(controller.phase.isListening || controller.phase.busy)
             } else {
-                Button("Download") { downloads.download(model) }.disabled(downloads.downloading != nil)
+                Button("Download") { downloads.download(model) }.disabled(downloads.isDownloadingAny)
             }
         } label: {
             Text(model.displayLabel)

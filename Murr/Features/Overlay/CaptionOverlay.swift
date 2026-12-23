@@ -120,7 +120,8 @@ struct CaptionOverlay: View {
                         let parts = mode == .original ? [caption.original]
                             : mode == .translated ? [caption.translation ?? caption.original]
                             : [caption.original, caption.translation].compactMap { $0 }
-                        return parts.joined(separator: "\n")
+                        let body = parts.joined(separator: "\n")
+                        return caption.speaker.map { "\($0): \(body)" } ?? body
                     }.joined(separator: "\n\n")
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(text, forType: .string)
@@ -219,6 +220,7 @@ struct CaptionOverlay: View {
                             CaptionText(original: displayOriginal, translated: displayTranslated,
                                         mode: mode, appearance: appearance,
                                         width: contentWidth,
+                                        speaker: caption.speaker,
                                         animate: !reduceMotion,
                                         originalTiming: originalTiming,
                                         translationTiming: translationTiming,
@@ -497,6 +499,7 @@ struct CaptionText: View {
     let mode: CaptionMode
     let appearance: CaptionAppearance
     let width: Double
+    var speaker: String? = nil
     var animate: Bool = false
     var originalTiming: CaptionTextTiming? = nil
     var translationTiming: CaptionTextTiming? = nil
@@ -505,6 +508,15 @@ struct CaptionText: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
+            if let speaker, !speaker.isEmpty {
+                let tint = SpeakerAppearance.color(for: speaker)
+                Text(speaker)
+                    .font(.system(size: max(10, min(13, appearance.originalSize * 0.55)), weight: .semibold))
+                    .foregroundStyle(tint)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(tint.opacity(0.20), in: Capsule())
+            }
             if mode != .translated {
                 SmoothCaptionBlock(
                     text: original,

@@ -20,10 +20,10 @@ enum TranscriptFile {
             encoder.dateEncodingStrategy = .iso8601
             return try encoder.encode(sanitized)
         case .txt:
-            text = captions.map { "\(timestamp($0.start))\n\(captionText($0))" }.joined(separator: "\n\n")
+            text = captions.map { "\(timestampHeader($0))\n\(captionText($0))" }.joined(separator: "\n\n")
         case .md:
             text = "# \(transcript.session.title)\n\n" + captions.map {
-                "**\(timestamp($0.start))**\n\n\(captionText($0))"
+                "**\(timestampHeader($0))**\n\n\(captionText($0))"
             }.joined(separator: "\n\n")
         case .srt:
             text = captions.isEmpty ? "" : captions.enumerated().map { index, caption in
@@ -46,14 +46,25 @@ enum TranscriptFile {
                       total / 1000 % 60, separator, total % 1000)
     }
 
+    private static func timestampHeader(_ caption: Caption) -> String {
+        if let speaker = caption.speaker, !speaker.isEmpty {
+            return "\(timestamp(caption.start)) · \(speaker)"
+        }
+        return timestamp(caption.start)
+    }
+
     private static func captionText(_ caption: Caption) -> String {
         [caption.original, caption.translation].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
     }
 
     private static func cueText(_ caption: Caption) -> String {
-        captionText(caption)
+        let base = captionText(caption)
             .replacingOccurrences(of: "-->", with: "->")
             .split(whereSeparator: \.isNewline)
             .joined(separator: "\n")
+        if let speaker = caption.speaker, !speaker.isEmpty {
+            return "\(speaker): \(base)"
+        }
+        return base
     }
 }

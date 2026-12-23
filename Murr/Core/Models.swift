@@ -105,6 +105,18 @@ struct ModelFile: Sendable {
     let sha256: String
 }
 
+enum VoiceprintModel {
+    static let title = "3D-Speaker CAM++"
+    static let sizeLabel = "28.3 MB"
+    static let directory = "speaker-campplus-zh-en"
+    static let file = ModelFile(
+        name: "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
+        bytes: 28_281_165,
+        sha256: "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b"
+    )
+    static let url = URL(string: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx")!
+}
+
 struct LanguageChoice: Identifiable, Hashable, Sendable {
     let id: String
     var name: String {
@@ -133,6 +145,7 @@ struct Caption: Identifiable, Codable, Hashable, Sendable {
     var translation: String? = nil
     var targetLanguage: String? = nil
     var recoveredDraft: Bool? = nil
+    var speaker: String? = nil
 }
 
 struct ArchiveEntry: Identifiable, Codable, Hashable, Sendable {
@@ -187,6 +200,7 @@ enum MurrPaths {
     static let support = URL.applicationSupportDirectory.appending(path: "Murr", directoryHint: .isDirectory)
     static let archive = support.appending(path: "Captions.sqlite3")
     static let models = support.appending(path: "Models", directoryHint: .isDirectory)
+    static let voiceprint = support.appending(path: "Voiceprint.json")
 }
 
 struct MurrError: LocalizedError, Sendable {
