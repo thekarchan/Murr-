@@ -9,17 +9,24 @@ struct CaptionOverlay: View {
     let hide: () -> Void
     var setCompact: (Bool) -> Void = { _ in }
     var onMascotHoverChange: (Bool) -> Void = { _ in }
+    var onBeginTextEditing: () -> Void = {}
 
     @State private var hovering = false
     @State private var contentHeight: CGFloat = 0
     @State private var compactDisplayed = true
     @State private var peekCollapseTask: Task<Void, Never>?
+    @State private var editingSpeaker: EditingSpeaker?
+    @State private var editingSpeakerName = ""
     @FocusState private var focused: Control?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
 
     private enum Control: Hashable { case pin, hide }
+    private struct EditingSpeaker: Equatable {
+        let captionID: UUID
+        let originalLabel: String
+    }
 
     var body: some View {
         let appearance = controller.preferences.appearance
@@ -70,6 +77,7 @@ struct CaptionOverlay: View {
                 setCompact(wantsCompact)
             } else {
                 hovering = false
+                cancelSpeakerEdit()
                 live.setHoldExpanded(false)
             }
         }
@@ -77,7 +85,7 @@ struct CaptionOverlay: View {
             peekCollapseTask?.cancel()
             if !shouldCompact {
                 applyCompactState(false)
-            } else if !hovering || live.captions.isEmpty {
+            } else if (!hovering && editingSpeaker == nil) || live.captions.isEmpty {
                 applyCompactState(true)
             }
         }
@@ -92,11 +100,11 @@ struct CaptionOverlay: View {
             if compactDisplayed {
                 onMascotHoverChange(isHovering)
             }
-            if !isHovering {
+            if !isHovering, editingSpeaker == nil {
                 if live.userPeekExpanded, live.silentIdle {
                     peekCollapseTask = Task { @MainActor in
                         try? await Task.sleep(for: .seconds(5))
-                        guard !Task.isCancelled, !hovering, live.silentIdle, live.draft.isEmpty else { return }
+                        guard !Task.isCancelled, !hovering, editingSpeaker == nil, live.silentIdle, live.draft.isEmpty else { return }
                         live.collapseToMascot()
                     }
                 } else if live.shouldShowCompactMascot, !compactDisplayed {
@@ -165,6 +173,7 @@ struct CaptionOverlay: View {
         guard compactDisplayed != compact else { return }
         hovering = false
         if compact {
+            cancelSpeakerEdit()
             controller.live.setHoldExpanded(false)
         }
         if reduceMotion {
@@ -217,6 +226,7 @@ struct CaptionOverlay: View {
                             } else {
                                 committedTranslationTiming
                             }
+                            let isEditingThisSpeaker = editingSpeaker?.captionID == caption.id
                             CaptionText(original: displayOriginal, translated: displayTranslated,
                                         mode: mode, appearance: appearance,
                                         width: contentWidth,
@@ -225,7 +235,19 @@ struct CaptionOverlay: View {
                                         originalTiming: originalTiming,
                                         translationTiming: translationTiming,
                                         draftHandoff: live.draftHandoff(for: caption.id),
-                                        translationDraftHandoff: live.translationDraftHandoff(for: caption.id))
+                                        translationDraftHandoff: live.translationDraftHandoff(for: caption.id),
+                                        isEditingSpeaker: isEditingThisSpeaker,
+                                        editingSpeakerName: $editingSpeakerName,
+                                        enrolledSpeakerNames: controller.voiceprint.speakers.map(\.name),
+                                        onBeginEditSpeaker: { label in
+                                            beginSpeakerEdit(captionID: caption.id, label: label)
+                                        },
+                                        onCommitSpeaker: { newName in
+                                            commitSpeakerEdit(newName)
+                                        },
+                                        onCancelSpeaker: {
+                                            cancelSpeakerEdit()
+                                        })
                                 .id(caption.id)
                         }
                         if !live.draft.isEmpty, !inlineDraft, (mode != .translated || draftTrans != nil) {
@@ -253,7 +275,7 @@ struct CaptionOverlay: View {
                 .onPreferenceChange(ContentHeightKey.self) { newHeight in
                     let grew = newHeight > contentHeight
                     contentHeight = newHeight
-                    guard !hovering, grew, newHeight > geometry.size.height else { return }
+                    guard !hovering, editingSpeaker == nil, grew, newHeight > geometry.size.height else { return }
                     scrollToLatest(scroll)
                 }
                 .scrollIndicators(.never)
@@ -273,15 +295,19 @@ struct CaptionOverlay: View {
                     )
                 }
                 .onChange(of: scrollTrigger) { _, _ in
-                    guard !hovering, contentHeight > geometry.size.height else { return }
+                    guard !hovering, editingSpeaker == nil, contentHeight > geometry.size.height else { return }
                     scrollToLatest(scroll)
                 }
                 .onChange(of: geometry.size) { _, newSize in
-                    guard !hovering, contentHeight > newSize.height else { return }
+                    guard !hovering, editingSpeaker == nil, contentHeight > newSize.height else { return }
                     scroll.scrollTo("latest", anchor: .bottom)
                 }
                 .onChange(of: hovering) { wasHovering, isHovering in
-                    guard wasHovering, !isHovering, contentHeight > geometry.size.height else { return }
+                    guard wasHovering, !isHovering, editingSpeaker == nil, contentHeight > geometry.size.height else { return }
+                    scrollToLatest(scroll)
+                }
+                .onChange(of: editingSpeaker) { wasEditing, isEditing in
+                    guard wasEditing != nil, isEditing == nil, !hovering, contentHeight > geometry.size.height else { return }
                     scrollToLatest(scroll)
                 }
                 .onAppear {
@@ -352,6 +378,52 @@ struct CaptionOverlay: View {
         } else {
             withAnimation(CaptionMotion.scrollAnimation) {
                 scroll.scrollTo("latest", anchor: .bottom)
+            }
+        }
+    }
+
+    private func beginSpeakerEdit(captionID: UUID, label: String) {
+        peekCollapseTask?.cancel()
+        editingSpeaker = EditingSpeaker(captionID: captionID, originalLabel: label)
+        editingSpeakerName = label.hasPrefix("Speaker ") ? "" : label
+        controller.live.setEditingSpeaker(true)
+        onBeginTextEditing()
+    }
+
+    private func cancelSpeakerEdit() {
+        guard editingSpeaker != nil else { return }
+        editingSpeaker = nil
+        editingSpeakerName = ""
+        controller.live.setEditingSpeaker(false)
+    }
+
+    private func commitSpeakerEdit(_ rawName: String) {
+        guard let target = editingSpeaker else { return }
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        cancelSpeakerEdit()
+        guard !trimmed.isEmpty else { return }
+        guard let sessionID = controller.currentArchiveID ?? controller.liveArchiveID else {
+            if target.originalLabel != trimmed {
+                controller.live.renameSpeaker(from: target.originalLabel, to: trimmed)
+                controller.live.show("Renamed to \(trimmed)")
+            }
+            return
+        }
+        Task {
+            do {
+                let savedVoiceprint = try await controller.claimSpeaker(
+                    from: target.originalLabel,
+                    to: trimmed,
+                    in: sessionID,
+                    rememberVoiceprint: true
+                )
+                if savedVoiceprint {
+                    controller.live.show("Saved voiceprint for \(trimmed)")
+                } else if target.originalLabel != trimmed {
+                    controller.live.show("Renamed to \(trimmed)")
+                }
+            } catch {
+                controller.live.show(error.localizedDescription)
             }
         }
     }
@@ -505,17 +577,26 @@ struct CaptionText: View {
     var translationTiming: CaptionTextTiming? = nil
     var draftHandoff: String? = nil
     var translationDraftHandoff: String? = nil
+    var isEditingSpeaker: Bool = false
+    var editingSpeakerName: Binding<String>? = nil
+    var enrolledSpeakerNames: [String] = []
+    var onBeginEditSpeaker: ((String) -> Void)? = nil
+    var onCommitSpeaker: ((String) -> Void)? = nil
+    var onCancelSpeaker: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             if let speaker, !speaker.isEmpty {
-                let tint = SpeakerAppearance.color(for: speaker)
-                Text(speaker)
-                    .font(.system(size: max(10, min(13, appearance.originalSize * 0.55)), weight: .semibold))
-                    .foregroundStyle(tint)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1.5)
-                    .background(tint.opacity(0.20), in: Capsule())
+                SpeakerOverlayBadge(
+                    speaker: speaker,
+                    fontSize: max(10, min(13, appearance.originalSize * 0.55)),
+                    isEditing: isEditingSpeaker,
+                    draftName: editingSpeakerName,
+                    enrolledNames: enrolledSpeakerNames,
+                    onBeginEdit: onBeginEditSpeaker,
+                    onCommit: onCommitSpeaker,
+                    onCancel: onCancelSpeaker
+                )
             }
             if mode != .translated {
                 SmoothCaptionBlock(
@@ -527,6 +608,7 @@ struct CaptionText: View {
                     timing: originalTiming,
                     handoff: draftHandoff
                 )
+                .textSelection(.enabled)
             }
             if mode != .original, let translated, !translated.isEmpty {
                 SmoothCaptionBlock(
@@ -538,11 +620,127 @@ struct CaptionText: View {
                     timing: translationTiming,
                     handoff: translationDraftHandoff
                 )
+                .textSelection(.enabled)
             }
         }
         .frame(width: width, alignment: .leading)
         .multilineTextAlignment(.leading)
-        .textSelection(.enabled)
+    }
+}
+
+private struct SpeakerOverlayBadge: View {
+    let speaker: String
+    let fontSize: CGFloat
+    let isEditing: Bool
+    let draftName: Binding<String>?
+    let enrolledNames: [String]
+    let onBeginEdit: ((String) -> Void)?
+    let onCommit: ((String) -> Void)?
+    let onCancel: (() -> Void)?
+
+    @State private var hovering = false
+    @FocusState private var fieldFocused: Bool
+
+    private var tint: Color { SpeakerAppearance.color(for: speaker) }
+
+    private func suggestions(for query: String) -> [String] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtered = enrolledNames.filter { name in
+            trimmed.isEmpty || name.localizedCaseInsensitiveContains(trimmed)
+        }
+        return Array(filtered.prefix(4))
+    }
+
+    var body: some View {
+        if isEditing, let draftName {
+            let trimmed = draftName.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let matches = suggestions(for: draftName.wrappedValue)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 5) {
+                    TextField("Name speaker…", text: draftName)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: fontSize, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(minWidth: 88, idealWidth: 120, maxWidth: 170)
+                        .focused($fieldFocused)
+                        .onSubmit {
+                            onCommit?(draftName.wrappedValue)
+                        }
+                        .onExitCommand {
+                            onCancel?()
+                        }
+
+                    Button {
+                        onCommit?(draftName.wrappedValue)
+                    } label: {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: max(9, fontSize - 2), weight: .bold))
+                            .foregroundStyle(trimmed.isEmpty ? .white.opacity(0.35) : tint)
+                            .frame(width: 16, height: 16)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(trimmed.isEmpty)
+                    .help("Save name & voiceprint")
+
+                    Button {
+                        onCancel?()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: max(8, fontSize - 2.5), weight: .bold))
+                            .foregroundStyle(.white.opacity(0.65))
+                            .frame(width: 16, height: 16)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Cancel")
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(.black.opacity(0.65), in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(tint.opacity(0.85), lineWidth: 1)
+                }
+
+                if !matches.isEmpty {
+                    HStack(spacing: 4) {
+                        ForEach(matches, id: \.self) { existing in
+                            let chipTint = SpeakerAppearance.color(for: existing)
+                            Button {
+                                onCommit?(existing)
+                            } label: {
+                                Text(existing)
+                                    .font(.system(size: max(9, fontSize - 1), weight: .medium))
+                                    .foregroundStyle(chipTint)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(chipTint.opacity(0.18), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Merge voiceprint into \(existing)")
+                        }
+                    }
+                }
+            }
+            .textSelection(.disabled)
+            .onAppear {
+                DispatchQueue.main.async {
+                    fieldFocused = true
+                }
+            }
+        } else {
+            Text(speaker)
+                .font(.system(size: fontSize, weight: .semibold))
+                .foregroundStyle(tint)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1.5)
+                .background(tint.opacity(hovering && onBeginEdit != nil ? 0.30 : 0.20), in: Capsule())
+                .contentShape(Capsule())
+                .textSelection(.disabled)
+                .onHover { hovering = $0 }
+                .onTapGesture(count: 2) {
+                    onBeginEdit?(speaker)
+                }
+                .help("Double-click to name speaker & save voiceprint")
+        }
     }
 }
 

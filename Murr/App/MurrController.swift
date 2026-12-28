@@ -59,6 +59,7 @@ final class MurrController {
     private(set) var archiveRevision = 0
     var archiveVisible = false
     private(set) var currentArchiveID: UUID?
+    private(set) var liveArchiveID: UUID?
     private(set) var shortcutErrors: Set<ShortcutAction> = []
     var onPreferencesChange: ((Preferences, Preferences) -> Void)?
     var onPhaseChange: (() -> Void)?
@@ -169,12 +170,16 @@ final class MurrController {
         let id = currentArchiveID
         let entry = ArchiveEntry(title: active.source.title, source: active.source.title, started: Date())
         currentArchiveID = entry.id
+        liveArchiveID = entry.id
         live.reset()
         live.show("New archive started")
         Task {
             do { try await active.session.split(entry, at: time) }
             catch {
-                if currentArchiveID == entry.id { currentArchiveID = id }
+                if currentArchiveID == entry.id {
+                    currentArchiveID = id
+                    liveArchiveID = id
+                }
                 fail(error.localizedDescription)
             }
         }
@@ -204,30 +209,34 @@ final class MurrController {
         }
     }
 
+    @discardableResult
     func claimSpeaker(from oldLabel: String, to newName: String, in sessionID: UUID,
-                      rememberVoiceprint: Bool) async throws {
+                      rememberVoiceprint: Bool) async throws -> Bool {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { return false }
         if oldLabel != trimmed {
             try await archive.renameSpeaker(from: oldLabel, to: trimmed, in: sessionID)
         }
         var updatedLibrary: VoiceprintLibrary?
+        var savedVoiceprint = false
         if rememberVoiceprint {
             let vectors = try await archive.speakerEmbeddings(label: trimmed, in: sessionID)
             if !vectors.isEmpty {
                 try voiceprint.mergeFromSession(name: trimmed, embeddings: vectors)
                 updatedLibrary = voiceprint.library
+                savedVoiceprint = true
             }
         }
-        if currentArchiveID == sessionID {
+        if currentArchiveID == sessionID || liveArchiveID == sessionID {
             if oldLabel != trimmed {
                 live.renameSpeaker(from: oldLabel, to: trimmed)
             }
-            if let session = active?.session {
+            if currentArchiveID == sessionID, let session = active?.session {
                 await session.renameSpeaker(from: oldLabel, to: trimmed, updatedLibrary: updatedLibrary)
             }
         }
         markArchiveChanged()
+        return savedVoiceprint
     }
 
     func clearAllVoiceprints() {
@@ -322,6 +331,7 @@ final class MurrController {
             await self?.receive(event, from: captureID)
         }
         currentArchiveID = entry.id
+        liveArchiveID = entry.id
         stableLanguage = nil
         candidateLanguage = nil
         cancelPlaybackMonitor()

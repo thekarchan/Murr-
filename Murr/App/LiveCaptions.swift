@@ -34,6 +34,7 @@ final class LiveCaptions {
     private(set) var silentIdle = false
     private(set) var userPeekExpanded = false
     private(set) var holdExpandedWhileHovering = false
+    private(set) var editingSpeaker = false
     private(set) var notice: String?
     private(set) var persistentNotice: String?
     private(set) var sourceBadge: CaptionSourceBadge?
@@ -56,7 +57,7 @@ final class LiveCaptions {
     var shouldShowCompactMascot: Bool {
         guard persistentNotice == nil else { return false }
         if speechDisplayActive || !currentDraft.isEmpty { return false }
-        if userPeekExpanded || holdExpandedWhileHovering { return false }
+        if userPeekExpanded || holdExpandedWhileHovering || editingSpeaker { return false }
         return true
     }
 
@@ -75,6 +76,7 @@ final class LiveCaptions {
             draftMergesWithLast = currentDraftMerges
         } else {
             holdExpandedWhileHovering = false
+            editingSpeaker = false
         }
     }
 
@@ -89,6 +91,7 @@ final class LiveCaptions {
         silentIdle = true
         userPeekExpanded = false
         holdExpandedWhileHovering = false
+        editingSpeaker = false
         clearAnimationMetadata()
         if visible {
             captions = []
@@ -358,6 +361,12 @@ final class LiveCaptions {
     func setHoldExpanded(_ hold: Bool) {
         guard holdExpandedWhileHovering != hold else { return }
         holdExpandedWhileHovering = hold
+        onStateChange?()
+    }
+
+    func setEditingSpeaker(_ editing: Bool) {
+        guard editingSpeaker != editing else { return }
+        editingSpeaker = editing
         onStateChange?()
     }
 

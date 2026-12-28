@@ -223,3 +223,17 @@ func backgroundTranscriptionModeNeverShowsOverlay() {
         inStandby: true
     ))
 }
+
+@Test
+@MainActor
+func editingSpeakerKeepsOverlayExpandedUntilFinished() {
+    let live = LiveCaptions()
+    live.setVisible(true)
+    #expect(live.shouldShowCompactMascot)
+    live.setEditingSpeaker(true)
+    #expect(!live.shouldShowCompactMascot)
+    live.setHoldExpanded(false)
+    #expect(!live.shouldShowCompactMascot)
+    live.setEditingSpeaker(false)
+    #expect(live.shouldShowCompactMascot)
+}

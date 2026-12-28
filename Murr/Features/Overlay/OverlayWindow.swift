@@ -442,7 +442,8 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
                 self?.hide()
             },
             setCompact: { [weak self] compact in self?.setCompact(compact) },
-            onMascotHoverChange: { [weak self] hovering in self?.handleMascotHoverChange(hovering) }
+            onMascotHoverChange: { [weak self] hovering in self?.handleMascotHoverChange(hovering) },
+            onBeginTextEditing: { [weak self] in self?.focusForTextEditing() }
         ))
         host.sizingOptions = []
         host.safeAreaRegions = []
@@ -461,6 +462,13 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
     private var canPlayStandby: Bool {
         visible && isCompact && !isMorphing && !controller.isWorking
             && !controller.live.voiceActive && !controller.live.playbackActive
+    }
+
+    private func focusForTextEditing() {
+        guard let panel = window, !isCompact else { return }
+        if !panel.isKeyWindow {
+            panel.makeKey()
+        }
     }
 
     private func syncStandbyMonitors() {
@@ -1030,10 +1038,13 @@ private final class FloatingCaptionPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { !isFloatingPanel }
 
+    private var isEditingText: Bool { firstResponder is NSTextView }
+
     var isSpaceDragging: Bool { dragStart?.isSpaceDrag == true }
 
     var isSpacePressed: Bool {
-        localSpaceDown
+        guard !isEditingText else { return false }
+        return localSpaceDown
             || CGEventSource.keyState(.hidSystemState, key: CGKeyCode(kVK_Space))
             || CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(kVK_Space))
     }
@@ -1056,7 +1067,7 @@ private final class FloatingCaptionPanel: NSPanel {
     private func installKeyMonitor() {
         guard keyMonitor == nil else { return }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
-            guard let self, event.keyCode == UInt16(kVK_Space), self.isVisible else { return event }
+            guard let self, event.keyCode == UInt16(kVK_Space), self.isVisible, !self.isEditingText else { return event }
             let activeForPanel = self.pointerInside || self.isKeyWindow || self.isSpaceDragging
             guard activeForPanel else { return event }
             let down = event.type == .keyDown
@@ -1178,13 +1189,13 @@ private final class FloatingCaptionPanel: NSPanel {
 
     override func sendEvent(_ event: NSEvent) {
         switch event.type {
-        case .keyDown where event.keyCode == UInt16(kVK_Space):
+        case .keyDown where event.keyCode == UInt16(kVK_Space) && !isEditingText:
             if !localSpaceDown {
                 localSpaceDown = true
                 updateCursorState()
             }
             return
-        case .keyUp where event.keyCode == UInt16(kVK_Space):
+        case .keyUp where event.keyCode == UInt16(kVK_Space) && !isEditingText:
             if localSpaceDown {
                 localSpaceDown = false
                 updateCursorState()
