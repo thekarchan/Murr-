@@ -36,6 +36,15 @@ final class MurrController {
             if oldValue.voiceprintEnabled != preferences.voiceprintEnabled {
                 refreshActiveVoiceprint()
             }
+            if oldValue.neuralVadEnabled != preferences.neuralVadEnabled {
+                refreshActiveVad()
+            }
+            if oldValue.microphoneNoiseThresholdDB != preferences.microphoneNoiseThresholdDB {
+                let rms = VoiceGate.rms(fromDecibels: preferences.microphoneNoiseThresholdDB)
+                if let session = active?.session {
+                    Task { await session.setMicrophoneNoiseThreshold(rms) }
+                }
+            }
         }
     }
 
@@ -184,6 +193,17 @@ final class MurrController {
         }
     }
 
+    func refreshActiveVad() {
+        guard let session = active?.session else { return }
+        let enabled = preferences.neuralVadEnabled
+        Task {
+            let detector: SileroVadDetector? = enabled
+                ? await Task.detached(priority: .utility) { SileroVadDetector.makeIfReady() }.value
+                : nil
+            await session.setNeuralVad(detector)
+        }
+    }
+
     func claimSpeaker(from oldLabel: String, to newName: String, in sessionID: UUID,
                       rememberVoiceprint: Bool) async throws {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -288,7 +308,17 @@ final class MurrController {
         let matcher: VoiceprintMatcher? = preferences.voiceprintEnabled
             ? await Task.detached(priority: .utility) { VoiceprintMatcher.makeIfReady() }.value
             : nil
-        let session = CaptionSession(store: archive, translator: translator, entry: entry, voiceprint: matcher) { [weak self] event in
+        let vadDetector: SileroVadDetector? = preferences.neuralVadEnabled
+            ? await Task.detached(priority: .utility) { SileroVadDetector.makeIfReady() }.value
+            : nil
+        let session = CaptionSession(
+            store: archive,
+            translator: translator,
+            entry: entry,
+            voiceprint: matcher,
+            neuralVad: vadDetector,
+            microphoneNoiseThresholdRMS: VoiceGate.rms(fromDecibels: preferences.microphoneNoiseThresholdDB)
+        ) { [weak self] event in
             await self?.receive(event, from: captureID)
         }
         currentArchiveID = entry.id

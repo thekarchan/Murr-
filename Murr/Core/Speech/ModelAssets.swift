@@ -22,6 +22,53 @@ actor ModelAssets {
         voiceprintFolder.appending(path: VoiceprintModel.file.name)
     }
 
+    static var vadFolder: URL {
+        MurrPaths.models.appending(path: SileroVadModel.directory, directoryHint: .isDirectory)
+    }
+
+    static var vadModelURL: URL {
+        vadFolder.appending(path: SileroVadModel.file.name)
+    }
+
+    func vadInstalled() -> Bool {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: Self.vadModelURL.path)
+        return (attributes?[.size] as? NSNumber)?.int64Value == SileroVadModel.file.bytes
+    }
+
+    func downloadVad(progress: (@Sendable (Double) -> Void)? = nil) async throws {
+        guard !downloading else { throw MurrError("Another model is already downloading.") }
+        downloading = true
+        defer { downloading = false }
+        let files = FileManager.default
+        let staging = MurrPaths.models.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try files.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: staging) }
+        let file = SileroVadModel.file
+        let destinationFile = staging.appending(path: file.name)
+        progress?(0)
+        try Task.checkCancellation()
+        let response = try await Self.fetchFile(from: SileroVadModel.url, to: destinationFile) { written in
+            progress?(min(1, max(0, Double(max(0, written)) / Double(file.bytes))))
+        }
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw MurrError("The model server could not complete the download.")
+        }
+        try verify(destinationFile, expected: file)
+        progress?(1)
+        let destination = Self.vadFolder
+        if files.fileExists(atPath: destination.path) {
+            _ = try files.replaceItemAt(destination, withItemAt: staging)
+        } else {
+            try files.moveItem(at: staging, to: destination)
+        }
+    }
+
+    func deleteVadModel() throws {
+        if FileManager.default.fileExists(atPath: Self.vadFolder.path) {
+            try FileManager.default.removeItem(at: Self.vadFolder)
+        }
+    }
+
     func voiceprintInstalled() -> Bool {
         let attributes = try? FileManager.default.attributesOfItem(atPath: Self.voiceprintModelURL.path)
         return (attributes?[.size] as? NSNumber)?.int64Value == VoiceprintModel.file.bytes
@@ -210,11 +257,14 @@ final class ModelDownloads {
     private(set) var voiceprintInstalled = false
     private(set) var downloadingVoiceprint = false
     private(set) var voiceprintProgress = 0.0
+    private(set) var vadInstalled = false
+    private(set) var downloadingVad = false
+    private(set) var vadProgress = 0.0
     var failure: String?
     @ObservationIgnored private var downloadTask: Task<Void, Never>?
 
     var hasInstalledModel: Bool { !installed.isEmpty }
-    var isDownloadingAny: Bool { downloading != nil || downloadingVoiceprint }
+    var isDownloadingAny: Bool { downloading != nil || downloadingVoiceprint || downloadingVad }
 
     init(assets: ModelAssets) {
         self.assets = assets
@@ -227,6 +277,7 @@ final class ModelDownloads {
         }
         installed = result
         voiceprintInstalled = await assets.voiceprintInstalled()
+        vadInstalled = await assets.vadInstalled()
     }
 
     func download(_ model: SpeechModel) {
@@ -327,6 +378,61 @@ final class ModelDownloads {
         Task {
             do {
                 try await assets.deleteVoiceprintModel()
+                await refresh()
+            } catch {
+                failure = error.localizedDescription
+            }
+        }
+    }
+
+    func downloadVad() async -> Bool {
+        if await assets.vadInstalled() {
+            vadInstalled = true
+            return true
+        }
+        guard !isDownloadingAny else { return false }
+        downloadingVad = true
+        vadProgress = 0
+        failure = nil
+        let assets = self.assets
+        let lastReported = OSAllocatedUnfairLock(initialState: -1.0)
+        var succeeded = false
+        let task = Task { [weak self] in
+            do {
+                try await assets.downloadVad { [weak self] value in
+                    let shouldEmit = lastReported.withLock { last -> Bool in
+                        guard value >= 1.0 || value - last >= 0.005 else { return false }
+                        last = value
+                        return true
+                    }
+                    guard shouldEmit else { return }
+                    Task { @MainActor in
+                        guard let self, self.downloadingVad else { return }
+                        self.vadProgress = value
+                    }
+                }
+                succeeded = true
+            } catch {
+                if !Task.isCancelled, (error as? URLError)?.code != .cancelled {
+                    self?.failure = error.localizedDescription
+                }
+            }
+            await self?.refresh()
+            self?.downloadingVad = false
+            self?.vadProgress = 0
+            self?.downloadTask = nil
+        }
+        downloadTask = task
+        await task.value
+        return succeeded && vadInstalled
+    }
+
+    func deleteVadModel() {
+        guard !downloadingVad else { return }
+        let assets = self.assets
+        Task {
+            do {
+                try await assets.deleteVadModel()
                 await refresh()
             } catch {
                 failure = error.localizedDescription

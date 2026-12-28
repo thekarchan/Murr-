@@ -80,6 +80,7 @@ MRVoiceResult MRVoiceDecode(MRVoiceDecoder *decoder, const float *samples, int32
     if (value) {
         if (value->text) result.text = strdup(value->text);
         if (value->lang) result.language = strdup(value->lang);
+        if (value->event) result.event = strdup(value->event);
         if (value->count > 0 && value->timestamps) result.firstWord = value->timestamps[0];
         decoder->freeResult(value);
     }
@@ -90,6 +91,7 @@ MRVoiceResult MRVoiceDecode(MRVoiceDecoder *decoder, const float *samples, int32
 void MRVoiceFreeResult(MRVoiceResult result) {
     free(result.text);
     free(result.language);
+    free(result.event);
 }
 
 struct MRSpeakerExtractor {
@@ -182,4 +184,100 @@ int32_t MRSpeakerExtract(MRSpeakerExtractor *extractor, const float *samples, in
     }
     extractor->destroyStream(stream);
     return written;
+}
+
+struct MRVadDetector {
+    void *library;
+    const SherpaOnnxVoiceActivityDetector *vad;
+    __typeof__(&SherpaOnnxDestroyVoiceActivityDetector) destroy;
+    __typeof__(&SherpaOnnxVoiceActivityDetectorAcceptWaveform) accept;
+    __typeof__(&SherpaOnnxVoiceActivityDetectorDetected) detected;
+    __typeof__(&SherpaOnnxVoiceActivityDetectorEmpty) empty;
+    __typeof__(&SherpaOnnxVoiceActivityDetectorClear) clear;
+    __typeof__(&SherpaOnnxVoiceActivityDetectorReset) reset;
+    float pending[512];
+    int32_t pendingCount;
+    int32_t lastDetected;
+};
+
+MRVadDetector *MRVadCreate(const char *libraryPath, const char *model, float threshold) {
+    void *library = dlopen(libraryPath, RTLD_NOW | RTLD_LOCAL);
+    if (!library) return NULL;
+    MRVadDetector *detector = calloc(1, sizeof(MRVadDetector));
+    if (!detector) {
+        dlclose(library);
+        return NULL;
+    }
+    detector->library = library;
+    __typeof__(&SherpaOnnxCreateVoiceActivityDetector) create =
+        dlsym(library, "SherpaOnnxCreateVoiceActivityDetector");
+    detector->destroy = dlsym(library, "SherpaOnnxDestroyVoiceActivityDetector");
+    detector->accept = dlsym(library, "SherpaOnnxVoiceActivityDetectorAcceptWaveform");
+    detector->detected = dlsym(library, "SherpaOnnxVoiceActivityDetectorDetected");
+    detector->empty = dlsym(library, "SherpaOnnxVoiceActivityDetectorEmpty");
+    detector->clear = dlsym(library, "SherpaOnnxVoiceActivityDetectorClear");
+    detector->reset = dlsym(library, "SherpaOnnxVoiceActivityDetectorReset");
+    if (!create || !detector->destroy || !detector->accept || !detector->detected ||
+        !detector->empty || !detector->clear || !detector->reset) {
+        MRVadDestroy(detector);
+        return NULL;
+    }
+
+    SherpaOnnxVadModelConfig config = {0};
+    config.silero_vad.model = model;
+    config.silero_vad.threshold = threshold;
+    config.silero_vad.min_silence_duration = 0.35f;
+    config.silero_vad.min_speech_duration = 0.20f;
+    config.silero_vad.window_size = 512;
+    config.silero_vad.max_speech_duration = 15.0f;
+    config.sample_rate = 16000;
+    config.num_threads = 1;
+    config.provider = "cpu";
+    config.debug = 0;
+
+    detector->vad = create(&config, 10.0f);
+    if (!detector->vad) {
+        MRVadDestroy(detector);
+        return NULL;
+    }
+    return detector;
+}
+
+void MRVadDestroy(MRVadDetector *vad) {
+    if (vad->vad) vad->destroy(vad->vad);
+    dlclose(vad->library);
+    free(vad);
+}
+
+int32_t MRVadProcess(MRVadDetector *vad, const float *samples, int32_t count) {
+    if (!vad || !vad->vad || !samples || count <= 0) return vad ? vad->lastDetected : 0;
+    int32_t offset = 0;
+    int32_t anyDetected = 0;
+    int32_t processedWindow = 0;
+    while (offset < count) {
+        int32_t space = 512 - vad->pendingCount;
+        int32_t take = (count - offset) < space ? (count - offset) : space;
+        memcpy(vad->pending + vad->pendingCount, samples + offset, (size_t)take * sizeof(float));
+        vad->pendingCount += take;
+        offset += take;
+        if (vad->pendingCount == 512) {
+            vad->accept(vad->vad, vad->pending, 512);
+            vad->pendingCount = 0;
+            processedWindow = 1;
+            int32_t isSpeech = vad->detected(vad->vad) ? 1 : 0;
+            vad->lastDetected = isSpeech;
+            if (isSpeech) anyDetected = 1;
+            if (!vad->empty(vad->vad)) {
+                vad->clear(vad->vad);
+            }
+        }
+    }
+    return processedWindow ? anyDetected : vad->lastDetected;
+}
+
+void MRVadReset(MRVadDetector *vad) {
+    if (!vad || !vad->vad) return;
+    vad->pendingCount = 0;
+    vad->lastDetected = 0;
+    vad->reset(vad->vad);
 }

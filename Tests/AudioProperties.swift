@@ -149,3 +149,71 @@ func convertedAnalyzerBuffersNeverOverlapAndPreserveGaps(seed: Int) {
         previousEnd = range.end
     }
 }
+
+@Test
+func microphoneNoiseGateRejectsDistantSoundAndRespectsCustomThreshold() {
+    func voiceTone(amplitude: Float, count: Int = 512) -> [Float] {
+        // ~312 Hz speech-like fundamental (low ZCR ~0.04, low crest factor ~1.41).
+        (0..<count).map { i in amplitude * sin(2 * .pi * 312.0 * Float(i) / Float(AudioFrame.rate)) }
+    }
+
+    var gate = VoiceGate()
+    let distant = voiceTone(amplitude: 0.015) // RMS ~0.0106 (-39.5 dBFS, beyond ~3 m)
+    let nearby = voiceTone(amplitude: 0.064)  // RMS ~0.045 (-26.9 dBFS, within ~1-3 m)
+
+    // 1. Distant speech is rejected even when sustained.
+    for i in 0..<8 {
+        let (result, wake) = gate.process(AudioFrame(track: .microphone, time: Double(i) * 0.032, samples: distant))
+        #expect(!result.voiced)
+        #expect(wake == nil)
+    }
+
+    // 2. Impulsive click/tap (high crest factor) is rejected.
+    var click = [Float](repeating: 0.001, count: 512)
+    click[100] = 0.65
+    #expect(VoiceGate.isLikelyMicrophoneNoise(samples: click, rms: 0.029, minimum: gate.microphoneMinimumRMS))
+
+    // 3. High zero-crossing hiss/friction is rejected.
+    let hiss = (0..<512).map { $0.isMultiple(of: 2) ? Float(0.05) : Float(-0.05) }
+    #expect(VoiceGate.isLikelyMicrophoneNoise(samples: hiss, rms: 0.05, minimum: gate.microphoneMinimumRMS))
+
+    // 4. Brief 64ms burst does not wake the gate due to attack hold.
+    let (burst1, wake1) = gate.process(AudioFrame(track: .microphone, time: 0.300, samples: nearby))
+    let (burst2, wake2) = gate.process(AudioFrame(track: .microphone, time: 0.332, samples: nearby))
+    #expect(!burst1.voiced && wake1 == nil)
+    #expect(!burst2.voiced && wake2 == nil)
+
+    // 5. Silero VAD rejection overrides loud non-speech sounds.
+    for i in 0..<8 {
+        let (rejected, wake) = gate.process(
+            AudioFrame(track: .microphone, time: 0.500 + Double(i) * 0.032, samples: nearby),
+            neuralVadDetected: false
+        )
+        #expect(!rejected.voiced)
+        #expect(wake == nil)
+    }
+
+    // 6. Sustained nearby speech (>= 0.18s) wakes the gate.
+    var woke = false
+    for i in 0..<8 {
+        let (result, wake) = gate.process(
+            AudioFrame(track: .microphone, time: 1.000 + Double(i) * 0.032, samples: nearby),
+            neuralVadDetected: true
+        )
+        if wake == true {
+            woke = true
+            #expect(result.voiced)
+        }
+    }
+    #expect(woke)
+
+    // 7. Raising the threshold to -22 dB (~0.079 RMS) filters out 0.045 RMS as well.
+    gate.microphoneMinimumRMS = VoiceGate.rms(fromDecibels: -22)
+    let (filteredResult, _) = gate.process(AudioFrame(track: .microphone, time: 1.500, samples: nearby), neuralVadDetected: true)
+    #expect(!filteredResult.voiced)
+
+    // 8. Lowering the threshold to -45 dB (~0.0056 RMS) allows the quiet distant signal.
+    gate.microphoneMinimumRMS = VoiceGate.rms(fromDecibels: -45)
+    let (allowedResult, _) = gate.process(AudioFrame(track: .microphone, time: 1.532, samples: distant), neuralVadDetected: true)
+    #expect(allowedResult.voiced)
+}

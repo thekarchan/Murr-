@@ -259,6 +259,7 @@ func preferencesResilientDecodingClampsOutOfRangeValues(seed: Int) throws {
     let decoded = try JSONDecoder().decode(Preferences.self, from: Data(json.utf8))
     #expect(decoded.mode == .system)
     #expect(decoded.displayMode == .overlay)
+    #expect(decoded.microphoneNoiseThresholdDB == VoiceGate.defaultMicrophoneThresholdDB)
     #expect(decoded.pinned == false)
     #expect(decoded.sourceLanguage == "ja-JP")
     #expect(decoded.appearance.originalSize == 10)
@@ -269,6 +270,110 @@ func preferencesResilientDecodingClampsOutOfRangeValues(seed: Int) throws {
 
     var backgroundPrefs = Preferences()
     backgroundPrefs.displayMode = .background
+    backgroundPrefs.microphoneNoiseThresholdDB = -26
     let roundTrip = try JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(backgroundPrefs))
     #expect(roundTrip.displayMode == .background)
+    #expect(roundTrip.microphoneNoiseThresholdDB == -26)
+    #expect(VoiceGate.clampThresholdDB(-100) == VoiceGate.microphoneThresholdDBRange.lowerBound)
+    #expect(VoiceGate.clampThresholdDB(5) == VoiceGate.microphoneThresholdDBRange.upperBound)
+    #expect(VoiceGate.clampThresholdDB(.nan) == VoiceGate.defaultMicrophoneThresholdDB)
+}
+
+@Test
+func languageStabilizerProtectsUnclearChineseAndAllowsGenuineSwitches() {
+    // 1. SenseVoice: first short mumbled Chinese misclassified as Korean is rescued via preferredHint.
+    var sv = LanguageStabilizer(preferredHint: "zh")
+    #expect(sv.evaluateSenseVoice(detected: "ko", text: "그", duration: 0.9, final: true) == .redecode("zh"))
+    sv.confirmFinal(language: "zh", visualLength: 2)
+    #expect(sv.dominant == "zh")
+
+    // Unclear Chinese misclassified as ko/ja/yue/short en stays locked to zh.
+    #expect(sv.evaluateSenseVoice(detected: "ko", text: "그거는", duration: 1.4, final: true) == .redecode("zh"))
+    #expect(sv.evaluateSenseVoice(detected: "ja", text: "えっとね", duration: 1.1, final: true) == .redecode("zh"))
+    #expect(sv.evaluateSenseVoice(detected: "yue", text: "呢個係", duration: 1.0, final: true) == .redecode("zh"))
+    #expect(sv.evaluateSenseVoice(detected: "en", text: "yeah", duration: 0.8, final: true) == .redecode("zh"))
+    #expect(sv.dominant == "zh")
+
+    // Genuine multi-word English utterance switches immediately.
+    #expect(sv.evaluateSenseVoice(
+        detected: "en",
+        text: "Welcome everyone to today's design review",
+        duration: 2.3,
+        final: true
+    ) == .accept("en"))
+    #expect(sv.dominant == "en")
+
+    // Two consecutive substantial Japanese phrases switch dominant to ja.
+    #expect(sv.evaluateSenseVoice(detected: "ja", text: "ありがとうございます", duration: 1.5, final: true) == .redecode("en"))
+    #expect(sv.dominant == "en")
+    #expect(sv.evaluateSenseVoice(detected: "ja", text: "よろしくお願いします", duration: 1.6, final: true) == .accept("ja"))
+    #expect(sv.dominant == "ja")
+
+    // Non-speech event filtering.
+    #expect(LanguageStabilizer.isNonSpeechEvent("<|BGM|>"))
+    #expect(LanguageStabilizer.isNonSpeechEvent("<|Breath|>"))
+    #expect(!LanguageStabilizer.isNonSpeechEvent("<|Speech|>"))
+    #expect(!LanguageStabilizer.isNonSpeechEvent(nil))
+
+    // 2. Whisper: uncertain first phrase prefers preferredHint when close behind.
+    var wh = LanguageStabilizer(preferredHint: "zh")
+    #expect(wh.resolveWhisper(
+        topLanguage: "cy", topProbability: 0.32, dominantProbability: 0, preferredProbability: 0.25,
+        duration: 0.9, final: true
+    ) == "zh")
+    #expect(wh.dominant == "zh")
+
+    // Ambiguous / short flip away from zh stays locked to zh.
+    #expect(wh.resolveWhisper(
+        topLanguage: "ko", topProbability: 0.58, dominantProbability: 0.22, preferredProbability: 0.22,
+        duration: 1.1, final: true
+    ) == "zh")
+    #expect(wh.dominant == "zh")
+
+    // High-confidence long English phrase switches cleanly.
+    #expect(wh.resolveWhisper(
+        topLanguage: "en", topProbability: 0.92, dominantProbability: 0.03, preferredProbability: 0.03,
+        duration: 2.2, final: true
+    ) == "en")
+    #expect(wh.dominant == "en")
+}
+
+@Test
+func speechNoiseFilterRejectsNonSpeechAndHallucinations() {
+    // Non-speech events with short hallucinated text are rejected.
+    #expect(SpeechNoiseFilter.isLikelyHallucination(text: "谢谢", duration: 0.8, isNonSpeechEvent: true))
+    #expect(SpeechNoiseFilter.isLikelyHallucination(text: "哈哈哈", duration: 1.0, isNonSpeechEvent: true))
+    // Substantial real speech over BGM is preserved.
+    #expect(!SpeechNoiseFilter.isLikelyHallucination(text: "今天我们来讨论一下方案", duration: 2.2, isNonSpeechEvent: true))
+
+    // High Whisper no_speech_prob is rejected.
+    #expect(SpeechNoiseFilter.isLikelyHallucination(text: "Hello everyone", duration: 1.2, noSpeechProb: 0.65))
+    // Known silence boilerplate with moderate no_speech_prob is rejected.
+    #expect(SpeechNoiseFilter.isLikelyHallucination(text: "Thanks for watching.", duration: 1.0, noSpeechProb: 0.42))
+    #expect(SpeechNoiseFilter.isLikelyHallucination(text: "字幕由社区提供", duration: 1.0, noSpeechProb: 0.40))
+
+    // Isolated short fillers when idle are rejected, but allowed in active conversation.
+    #expect(SpeechNoiseFilter.isLikelyHallucination(text: "嗯", duration: 0.35, inActiveConversation: false))
+    #expect(SpeechNoiseFilter.isLikelyHallucination(text: "uh", duration: 0.40, inActiveConversation: false))
+    #expect(!SpeechNoiseFilter.isLikelyHallucination(text: "嗯", duration: 0.35, inActiveConversation: true))
+    // Normal short words are preserved.
+    #expect(!SpeechNoiseFilter.isLikelyHallucination(text: "好的", duration: 0.45, inActiveConversation: false))
+    #expect(!SpeechNoiseFilter.isLikelyHallucination(text: "OK sure", duration: 0.50, inActiveConversation: false))
+}
+
+@Test
+@MainActor
+func liveCaptionsExpandsOnlyOnRecognizedText() {
+    let live = LiveCaptions()
+    #expect(live.shouldShowCompactMascot)
+    // Raw voice/sound activity alone must not expand the desktop caption overlay.
+    live.setVoiceActive(true)
+    #expect(live.shouldShowCompactMascot)
+    // Recognized draft text immediately expands the overlay.
+    live.setDraft("你好")
+    #expect(!live.shouldShowCompactMascot)
+    live.setDraft("")
+    // Confirmed caption also keeps the overlay expanded.
+    live.append(Caption(start: 0, end: 1, original: "你好世界", sourceLanguage: "zh"))
+    #expect(!live.shouldShowCompactMascot)
 }

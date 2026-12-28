@@ -134,6 +134,18 @@ enum VoiceprintModel {
     static let url = URL(string: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx")!
 }
 
+enum SileroVadModel {
+    static let title = "Silero VAD"
+    static let sizeLabel = "0.6 MB"
+    static let directory = "silero-vad"
+    static let file = ModelFile(
+        name: "silero_vad.onnx",
+        bytes: 643_854,
+        sha256: "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
+    )
+    static let url = URL(string: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx")!
+}
+
 struct LanguageChoice: Identifiable, Hashable, Sendable {
     let id: String
     var name: String {

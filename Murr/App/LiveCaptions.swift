@@ -30,6 +30,7 @@ final class LiveCaptions {
     private(set) var draftMergesWithLast = false
     private(set) var voiceActive = false
     private(set) var playbackActive = false
+    private(set) var speechDisplayActive = false
     private(set) var silentIdle = false
     private(set) var userPeekExpanded = false
     private(set) var holdExpandedWhileHovering = false
@@ -42,6 +43,7 @@ final class LiveCaptions {
     private var currentDraftTranslation = ""
     private var currentDraftMerges = false
     private var toast: Task<Void, Never>?
+    private var speechDisplayHoldTask: Task<Void, Never>?
     @ObservationIgnored private var originalTimings: [UUID: CaptionTextTiming] = [:]
     @ObservationIgnored private var translationTimings: [UUID: CaptionTextTiming] = [:]
     @ObservationIgnored private(set) var draftTiming: CaptionTextTiming?
@@ -53,7 +55,7 @@ final class LiveCaptions {
 
     var shouldShowCompactMascot: Bool {
         guard persistentNotice == nil else { return false }
-        if playbackActive || !currentDraft.isEmpty { return false }
+        if speechDisplayActive || !currentDraft.isEmpty { return false }
         if userPeekExpanded || holdExpandedWhileHovering { return false }
         return true
     }
@@ -81,6 +83,9 @@ final class LiveCaptions {
         clearCurrentDraft()
         voiceActive = false
         playbackActive = false
+        speechDisplayActive = false
+        speechDisplayHoldTask?.cancel()
+        speechDisplayHoldTask = nil
         silentIdle = true
         userPeekExpanded = false
         holdExpandedWhileHovering = false
@@ -126,6 +131,8 @@ final class LiveCaptions {
         retained.append(inserted)
         if retained.count > 500 { retained.removeFirst(retained.count - 500) }
         clearCurrentDraft()
+        speechDisplayActive = true
+        scheduleSpeechDisplayHold()
         silentIdle = false
         userPeekExpanded = false
         if visible {
@@ -174,6 +181,8 @@ final class LiveCaptions {
             previous = nil
         }
         clearCurrentDraft()
+        speechDisplayActive = true
+        scheduleSpeechDisplayHold()
         silentIdle = false
         userPeekExpanded = false
         if visible {
@@ -261,10 +270,15 @@ final class LiveCaptions {
         currentDraft = text
         currentDraftMerges = nextMerges
         if !text.isEmpty {
+            speechDisplayHoldTask?.cancel()
+            speechDisplayHoldTask = nil
+            speechDisplayActive = true
             silentIdle = false
             userPeekExpanded = false
             voiceActive = true
             playbackActive = true
+        } else if speechDisplayActive {
+            scheduleSpeechDisplayHold()
         }
         if visible {
             if text.isEmpty {
@@ -320,10 +334,25 @@ final class LiveCaptions {
             silentIdle = false
         } else {
             voiceActive = false
+            speechDisplayHoldTask?.cancel()
+            speechDisplayHoldTask = nil
+            speechDisplayActive = false
             silentIdle = true
             userPeekExpanded = false
         }
         onStateChange?()
+    }
+
+    private func scheduleSpeechDisplayHold() {
+        speechDisplayHoldTask?.cancel()
+        speechDisplayHoldTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(4500)) }
+            catch { return }
+            guard !Task.isCancelled, let self, self.currentDraft.isEmpty else { return }
+            self.speechDisplayActive = false
+            self.speechDisplayHoldTask = nil
+            self.onStateChange?()
+        }
     }
 
     func setHoldExpanded(_ hold: Bool) {

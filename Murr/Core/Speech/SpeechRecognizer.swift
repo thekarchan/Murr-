@@ -206,10 +206,10 @@ enum SpeechRecognizer {
         let interimStepSamples: Int
         switch model {
         case .senseVoice:
-            firstDraftSamples = lowLatency ? 3_680 : 6_400
+            firstDraftSamples = lowLatency ? 5_600 : 7_200
             interimStepSamples = lowLatency ? 4_000 : 8_800
         case .tiny:
-            firstDraftSamples = lowLatency ? 5_600 : 9_600
+            firstDraftSamples = lowLatency ? 6_400 : 9_600
             interimStepSamples = lowLatency ? 6_400 : 11_200
         case .turbo:
             firstDraftSamples = 11_200
@@ -227,6 +227,9 @@ enum SpeechRecognizer {
                 let activeDecoder = try decoder ?? makeDecoder(model, language: language)
                 decoder = activeDecoder
                 try await decode(completed, with: activeDecoder, language: language, emit: emit)
+                activeDecoder.resetLanguageContext()
+            } else if value.beginsArchive {
+                decoder?.resetLanguageContext()
             }
             guard let work = phrase.add(value, interim: allowInterim) else { continue }
             if decoder == nil { decoder = try makeDecoder(model, language: language) }
@@ -323,6 +326,241 @@ enum SpeechRecognizer {
 
 protocol PhraseDecoder {
     func decode(_ phrase: SpeechPhrase, language: String) throws -> [Caption]
+    func resetLanguageContext()
+}
+
+extension PhraseDecoder {
+    func resetLanguageContext() {}
+}
+
+struct LanguageStabilizer: Sendable {
+    enum SenseVoiceDecision: Equatable, Sendable {
+        case accept(String)
+        case redecode(String)
+    }
+
+    private(set) var dominant: String?
+    private var pendingSwitch: (language: String, count: Int)?
+    let preferredHint: String?
+
+    init(preferredHint: String? = Self.systemPreferredLanguage()) {
+        self.preferredHint = preferredHint.map(LanguageChoice.base)
+    }
+
+    mutating func reset() {
+        dominant = nil
+        pendingSwitch = nil
+    }
+
+    static func systemPreferredLanguage(supported: Set<String>? = nil) -> String? {
+        for identifier in Locale.preferredLanguages {
+            let base = LanguageChoice.base(identifier)
+            guard !base.isEmpty else { continue }
+            if let supported {
+                if supported.contains(base) { return base }
+            } else {
+                return base
+            }
+        }
+        return nil
+    }
+
+    static func isNonSpeechEvent(_ rawEvent: String?) -> Bool {
+        guard let rawEvent else { return false }
+        let trimmed = rawEvent.trimmingCharacters(in: CharacterSet(charactersIn: "<>| ").union(.whitespacesAndNewlines)).lowercased()
+        guard !trimmed.isEmpty else { return false }
+        return trimmed != "speech"
+    }
+
+    static func isClearEnglishUtterance(_ text: String, duration: Double) -> Bool {
+        guard duration >= 1.8 else { return false }
+        let words = text.split(whereSeparator: \.isWhitespace)
+        guard words.count >= 4 else { return false }
+        var latinLetters = 0
+        var totalLetters = 0
+        for scalar in text.unicodeScalars where CharacterSet.letters.contains(scalar) {
+            totalLetters += 1
+            if (0x41...0x5A).contains(scalar.value) || (0x61...0x7A).contains(scalar.value) {
+                latinLetters += 1
+            }
+        }
+        return latinLetters >= 16 && totalLetters > 0 && Double(latinLetters) / Double(totalLetters) >= 0.8
+    }
+
+    mutating func evaluateSenseVoice(detected: String, text: String, duration: Double, final: Bool) -> SenseVoiceDecision {
+        let base = detected == "und" ? "und" : LanguageChoice.base(detected)
+        let visualLength = CaptionFormatting.visualLength(text)
+
+        if base == "und" {
+            if let fallback = dominant ?? preferredHint {
+                return .redecode(fallback)
+            }
+            return .accept("und")
+        }
+
+        if let current = dominant {
+            if base == current {
+                if final { pendingSwitch = nil }
+                return .accept(current)
+            }
+
+            if final, base == "en", Self.isClearEnglishUtterance(text, duration: duration) {
+                dominant = "en"
+                pendingSwitch = nil
+                return .accept("en")
+            }
+
+            if final, duration >= 1.2, visualLength >= 6 {
+                if pendingSwitch?.language == base {
+                    let count = (pendingSwitch?.count ?? 0) + 1
+                    if count >= 2 {
+                        dominant = base
+                        pendingSwitch = nil
+                        return .accept(base)
+                    }
+                    pendingSwitch = (base, count)
+                } else {
+                    pendingSwitch = (base, 1)
+                }
+            }
+            return .redecode(current)
+        }
+
+        if let hint = preferredHint, base != hint {
+            let isClearFirst = duration >= 1.5 && visualLength >= 6
+            if !isClearFirst {
+                return .redecode(hint)
+            }
+        }
+
+        if final, visualLength >= 2 {
+            dominant = base
+            pendingSwitch = nil
+        }
+        return .accept(base)
+    }
+
+    mutating func confirmFinal(language: String, visualLength: Int) {
+        let base = LanguageChoice.base(language)
+        guard base != "und", !base.isEmpty, visualLength >= 2 else { return }
+        if dominant == nil {
+            dominant = base
+            pendingSwitch = nil
+        }
+    }
+
+    mutating func resolveWhisper(
+        topLanguage: String,
+        topProbability: Float,
+        dominantProbability: Float,
+        preferredProbability: Float,
+        duration: Double,
+        final: Bool
+    ) -> String {
+        let top = topLanguage == "und" ? "und" : LanguageChoice.base(topLanguage)
+        guard top != "und" else { return dominant ?? preferredHint ?? "auto" }
+
+        if let current = dominant {
+            if top == current {
+                if final { pendingSwitch = nil }
+                return current
+            }
+
+            let strongSwitch = final
+                && duration >= 1.8
+                && topProbability >= 0.80
+                && dominantProbability < 0.15
+                && topProbability >= max(dominantProbability, 0.01) * 3.0
+            if strongSwitch {
+                dominant = top
+                pendingSwitch = nil
+                return top
+            }
+
+            if final, duration >= 1.0, topProbability >= 0.65, dominantProbability < 0.25 {
+                if pendingSwitch?.language == top {
+                    let count = (pendingSwitch?.count ?? 0) + 1
+                    if count >= 2 {
+                        dominant = top
+                        pendingSwitch = nil
+                        return top
+                    }
+                    pendingSwitch = (top, count)
+                } else {
+                    pendingSwitch = (top, 1)
+                }
+            }
+            return current
+        }
+
+        if let hint = preferredHint, top != hint, topProbability < 0.60,
+           preferredProbability >= 0.18, preferredProbability >= topProbability * 0.55 {
+            if final, duration >= 0.8 {
+                dominant = hint
+                pendingSwitch = nil
+            }
+            return hint
+        }
+
+        if final, duration >= 0.8, topProbability >= 0.55 {
+            dominant = top
+            pendingSwitch = nil
+        }
+        return top
+    }
+}
+
+enum SpeechNoiseFilter {
+    private static let isolatedFillers: Set<String> = [
+        "嗯", "啊", "哦", "呃", "诶", "哎", "唉", "哼", "哈", "唔", "嘿",
+        "uh", "um", "ah", "oh", "hm", "hmm", "er", "a", "i", "o",
+        "그", "아", "어", "음", "あ", "え", "お", "ん"
+    ]
+
+    private static let silenceHallucinations: [String] = [
+        "thanks for watching",
+        "thank you for watching",
+        "thank you",
+        "subtitles by",
+        "subtitle by",
+        "transcribed by",
+        "please subscribe",
+        "字幕由",
+        "请不吝点赞",
+        "感谢观看",
+        "谢谢观看",
+        "ご視聴ありがとうございました",
+        "チャンネル登録",
+        "mbc 뉴스",
+        "시청해 주셔서 감사합니다"
+    ]
+
+    static func isLikelyHallucination(
+        text: String,
+        duration: Double,
+        noSpeechProb: Float = 0,
+        isNonSpeechEvent: Bool = false,
+        inActiveConversation: Bool = false
+    ) -> Bool {
+        let cleaned = CaptionFormatting.clean(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return true }
+        let visualLength = CaptionFormatting.visualLength(cleaned)
+
+        if isNonSpeechEvent && visualLength <= 6 {
+            return true
+        }
+        if noSpeechProb >= 0.55 {
+            return true
+        }
+        let lower = cleaned.lowercased()
+        if noSpeechProb >= 0.35 && silenceHallucinations.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        if !inActiveConversation && duration < 0.55 && visualLength <= 2 && isolatedFillers.contains(lower) {
+            return true
+        }
+        return false
+    }
 }
 
 struct SpeechPhrase {
@@ -333,7 +571,7 @@ struct SpeechPhrase {
 
 struct PhraseAccumulator {
     static let leadCapacity = 2_400
-    static let minimumVoicedSamples = 2_080
+    static let minimumVoicedSamples = 4_000
 
     private var leadRing = [Float](repeating: 0, count: leadCapacity)
     private var leadWrite = 0

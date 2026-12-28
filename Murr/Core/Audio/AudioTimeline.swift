@@ -133,14 +133,96 @@ final class AudioRoute: Sendable {
     }
 }
 
+final class SileroVadDetector: @unchecked Sendable {
+    private let handle: OpaquePointer
+
+    init?(libraryPath: String, modelPath: String, threshold: Float = 0.55) {
+        guard let handle = MRVadCreate(libraryPath, modelPath, threshold) else { return nil }
+        self.handle = handle
+    }
+
+    static func makeIfReady(threshold: Float = 0.55) -> SileroVadDetector? {
+        guard let library = Bundle.main.privateFrameworksURL?.appending(path: "libsherpa-onnx-c-api.dylib") else {
+            return nil
+        }
+        let modelURL = ModelAssets.vadModelURL
+        let attributes = try? FileManager.default.attributesOfItem(atPath: modelURL.path)
+        guard (attributes?[.size] as? NSNumber)?.int64Value == SileroVadModel.file.bytes else {
+            return nil
+        }
+        return SileroVadDetector(libraryPath: library.path, modelPath: modelURL.path, threshold: threshold)
+    }
+
+    deinit {
+        MRVadDestroy(handle)
+    }
+
+    func process(_ samples: [Float]) -> Bool {
+        samples.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress, !buffer.isEmpty else { return false }
+            return MRVadProcess(handle, base, Int32(buffer.count)) != 0
+        }
+    }
+
+    func reset() {
+        MRVadReset(handle)
+    }
+}
+
 struct VoiceGate {
+    static let defaultMicrophoneThresholdDB: Double = -34.0
+    static let microphoneThresholdDBRange: ClosedRange<Double> = -55.0 ... -15.0
+    static let microphoneAttackHoldSeconds: Double = 0.18
+    static let microphoneReleaseHoldSeconds: Double = 3.5
+
+    static func clampThresholdDB(_ db: Double) -> Double {
+        guard db.isFinite else { return defaultMicrophoneThresholdDB }
+        return min(microphoneThresholdDBRange.upperBound, max(microphoneThresholdDBRange.lowerBound, db))
+    }
+
+    static func rms(fromDecibels db: Double) -> Float {
+        Float(pow(10.0, clampThresholdDB(db) / 20.0))
+    }
+
+    static func isLikelyMicrophoneNoise(samples: [Float], rms: Float, minimum: Float) -> Bool {
+        guard !samples.isEmpty, rms.isFinite, rms > 0 else { return true }
+        var peak: Float = 0
+        samples.withUnsafeBufferPointer { buffer in
+            if let base = buffer.baseAddress {
+                vDSP_maxmgv(base, 1, &peak, vDSP_Length(buffer.count))
+            }
+        }
+        // Sharp impulsive clicks/taps (keyboard, mouse, desk knocks) have a high crest factor.
+        let crestFactor = peak / max(rms, 1e-6)
+        if crestFactor > 7.5 && rms < minimum * 4.0 {
+            return true
+        }
+        // High zero-crossing rate indicates broadband friction/rustling/hiss rather than voiced speech.
+        if samples.count >= 16 {
+            var crossings = 0
+            var previous = samples[0] >= 0
+            for index in 1..<samples.count {
+                let current = samples[index] >= 0
+                if current != previous {
+                    crossings += 1
+                    previous = current
+                }
+            }
+            let zcr = Double(crossings) / Double(samples.count - 1)
+            if zcr > 0.42 {
+                return true
+            }
+        }
+        return false
+    }
+
     private struct TrackLevel {
         var floor: Float = 0.00003
         var recentPeak: Float = 0
         var floorWindow: Float = .greatestFiniteMagnitude
         var floorDuration = 0.0
 
-        mutating func isVoiced(rms: Float, duration: Double, track: CaptureTrack) -> Bool {
+        mutating func isVoiced(rms: Float, duration: Double, track: CaptureTrack, microphoneMinimum: Float) -> Bool {
             if rms.isFinite {
                 recentPeak = max(rms, recentPeak * exp(-Float(duration) / 0.32))
                 floorWindow = min(floorWindow, rms)
@@ -155,31 +237,38 @@ struct VoiceGate {
             }
             // A process tap can carry intelligible PCM far below the acoustic noise floor of a microphone.
             let systemMinimum = min(Float(0.0015), max(0.00005, recentPeak * 0.025))
-            let minimum = track == .microphone ? 0.008 : systemMinimum
+            let minimum = track == .microphone ? microphoneMinimum : systemMinimum
             return rms.isFinite && rms > max(minimum, floor * 2.5)
         }
     }
 
+    var microphoneMinimumRMS: Float
     private var active = false
     private var restingOnUnvoiced = false
     private var digitalZeroDuration = 0.0
     private var unvoicedDuration = 0.0
+    private var microphoneAttackDuration = 0.0
     private var systemLevel = TrackLevel()
     private var microphoneLevel = TrackLevel()
 
-    mutating func process(_ frame: AudioFrame) -> (SpeechFrame, Bool?) {
+    init(microphoneMinimumRMS: Float = VoiceGate.rms(fromDecibels: VoiceGate.defaultMicrophoneThresholdDB)) {
+        self.microphoneMinimumRMS = microphoneMinimumRMS
+    }
+
+    mutating func process(_ frame: AudioFrame, neuralVadDetected: Bool? = nil) -> (SpeechFrame, Bool?) {
         var rms: Float = 0
         frame.samples.withUnsafeBufferPointer { samples in
             if let base = samples.baseAddress { vDSP_rmsqv(base, 1, &rms, vDSP_Length(samples.count)) }
         }
 
-        let voiced = switch frame.track {
-        case .system: systemLevel.isVoiced(rms: rms, duration: frame.duration, track: .system)
-        case .microphone: microphoneLevel.isVoiced(rms: rms, duration: frame.duration, track: .microphone)
+        let levelVoiced = switch frame.track {
+        case .system: systemLevel.isVoiced(rms: rms, duration: frame.duration, track: .system, microphoneMinimum: microphoneMinimumRMS)
+        case .microphone: microphoneLevel.isVoiced(rms: rms, duration: frame.duration, track: .microphone, microphoneMinimum: microphoneMinimumRMS)
         }
 
         switch frame.track {
         case .system:
+            let voiced = levelVoiced
             let isDigitalSilence = !rms.isFinite || rms < 0.000015
             if isDigitalSilence {
                 digitalZeroDuration += frame.duration
@@ -222,16 +311,25 @@ struct VoiceGate {
             return (SpeechFrame(frame: frame, voiced: voiced), nil)
 
         case .microphone:
-            if voiced {
+            let acousticVoiced = levelVoiced && !Self.isLikelyMicrophoneNoise(samples: frame.samples, rms: rms, minimum: microphoneMinimumRMS)
+            let candidateVoiced = acousticVoiced && (neuralVadDetected ?? true)
+            if candidateVoiced {
                 unvoicedDuration = 0
-                if !active {
+                if active {
+                    return (SpeechFrame(frame: frame, voiced: true), nil)
+                }
+                microphoneAttackDuration += frame.duration
+                if microphoneAttackDuration >= Self.microphoneAttackHoldSeconds {
                     active = true
+                    microphoneAttackDuration = 0
                     return (SpeechFrame(frame: frame, voiced: true), true)
                 }
-                return (SpeechFrame(frame: frame, voiced: true), nil)
+                // Buffer into PhraseAccumulator's lead ring until sustained speech is confirmed.
+                return (SpeechFrame(frame: frame, voiced: false), nil)
             }
+            microphoneAttackDuration = 0
             unvoicedDuration += frame.duration
-            if active, unvoicedDuration >= 6.0 {
+            if active, unvoicedDuration >= Self.microphoneReleaseHoldSeconds {
                 active = false
                 return (SpeechFrame(frame: frame, voiced: false), false)
             }

@@ -23,6 +23,7 @@ actor CaptionSession {
     private let translator: LiveTranslation
     private let update: @Sendable (SessionUpdate) async -> Void
     private var voiceprint: VoiceprintMatcher?
+    private var neuralVad: SileroVadDetector?
     private var audioWindow = AudioWindowBuffer()
     private var savedSpeakerCounts: [UUID: [String: Int]] = [:]
     private var segments: [Segment]
@@ -38,12 +39,24 @@ actor CaptionSession {
 
     init(store: ArchiveStore, translator: LiveTranslation, entry: ArchiveEntry,
          voiceprint: VoiceprintMatcher? = nil,
+         neuralVad: SileroVadDetector? = nil,
+         microphoneNoiseThresholdRMS: Float = VoiceGate.rms(fromDecibels: VoiceGate.defaultMicrophoneThresholdDB),
          update: @escaping @Sendable (SessionUpdate) async -> Void) {
         self.store = store
         self.translator = translator
         self.voiceprint = voiceprint
+        self.neuralVad = neuralVad
+        self.silenceMonitor = VoiceGate(microphoneMinimumRMS: microphoneNoiseThresholdRMS)
         self.update = update
         self.segments = [Segment(entry: entry, offset: 0)]
+    }
+
+    func setMicrophoneNoiseThreshold(_ rms: Float) {
+        silenceMonitor.microphoneMinimumRMS = rms
+    }
+
+    func setNeuralVad(_ detector: SileroVadDetector?) {
+        neuralVad = detector
     }
 
     func setVoiceprint(_ matcher: VoiceprintMatcher?) {
@@ -66,6 +79,7 @@ actor CaptionSession {
         lastCaption = nil
         draftState = (false, nil)
         voiceprint?.resetSession()
+        neuralVad?.reset()
         segments[segments.count - 1].entry.ended = entry.started
         segments.append(Segment(entry: entry, offset: offset))
         try await store.finish(previous.entry.id, at: entry.started)
@@ -114,7 +128,8 @@ actor CaptionSession {
         if voiceprint != nil {
             audioWindow.append(start: frame.time, samples: frame.samples)
         }
-        var (voice, changed) = silenceMonitor.process(frame)
+        let vadDetected: Bool? = frame.track == .microphone ? neuralVad?.process(frame.samples) : nil
+        var (voice, changed) = silenceMonitor.process(frame, neuralVadDetected: vadDetected)
         let archive = segments.last(where: { $0.offset <= frame.time })?.entry.id
         let switchedArchive = lastSpeechArchive != nil && lastSpeechArchive != archive
         let switchedTrack = lastSpeechTrack != nil && lastSpeechTrack != frame.track

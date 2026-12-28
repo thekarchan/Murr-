@@ -216,6 +216,64 @@ struct SettingsView: View {
                     .disabled(controller.phase.busy)
                 }
             }
+            Section {
+                LabeledContent {
+                    HStack(spacing: 10) {
+                        Slider(
+                            value: $controller.preferences.microphoneNoiseThresholdDB,
+                            in: VoiceGate.microphoneThresholdDBRange,
+                            step: 1
+                        )
+                        .accessibilityLabel("Microphone Noise Gate Threshold")
+                        Text("\(Int(controller.preferences.microphoneNoiseThresholdDB.rounded())) dB")
+                            .monospacedDigit()
+                            .frame(width: 52, alignment: .trailing)
+                    }
+                } label: {
+                    Text("Noise Gate Threshold")
+                    Text(noiseGateRangeLabel(for: controller.preferences.microphoneNoiseThresholdDB))
+                }
+                if controller.preferences.microphoneNoiseThresholdDB != VoiceGate.defaultMicrophoneThresholdDB {
+                    Button("Restore Default (\(Int(VoiceGate.defaultMicrophoneThresholdDB)) dB)") {
+                        controller.preferences.microphoneNoiseThresholdDB = VoiceGate.defaultMicrophoneThresholdDB
+                    }
+                }
+                Toggle("Neural Speech Filter (Silero VAD)", isOn: $controller.preferences.neuralVadEnabled)
+                LabeledContent {
+                    let downloads = controller.modelDownloads
+                    if downloads.downloadingVad {
+                        if downloads.vadProgress > 0 {
+                            ProgressView(value: downloads.vadProgress)
+                                .frame(width: 80)
+                            Text("\(Int((downloads.vadProgress * 100).rounded()))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(width: 34, alignment: .trailing)
+                        } else {
+                            ProgressView().controlSize(.small)
+                        }
+                        Button("Cancel") { downloads.cancel() }
+                    } else if downloads.vadInstalled {
+                        Label("Installed", systemImage: "checkmark.circle").foregroundStyle(.secondary)
+                        Button("Delete Model", role: .destructive) {
+                            downloads.deleteVadModel()
+                        }
+                        .disabled(controller.phase.busy || controller.phase.isListening)
+                    } else {
+                        Button("Download (\(SileroVadModel.sizeLabel))") {
+                            Task { _ = await downloads.downloadVad() }
+                        }
+                        .disabled(downloads.isDownloadingAny)
+                    }
+                } label: {
+                    Text("Local Speech Detector")
+                    Text("Uses on-device Silero VAD to reject keyboards, clicks, music, and non-speech sounds.")
+                }
+            } header: {
+                Text("Microphone Noise Filter")
+            } footer: {
+                Text("Sounds quieter than this threshold (such as distant voices beyond ~3 m or ambient room noise) are ignored as background noise. Higher dB values filter out more distant sound. When Silero VAD is installed and enabled, non-speech sounds are also filtered locally.")
+            }
             Section("Permissions") {
                 if mode.usesMicrophone {
                     LabeledContent("Microphone") {
@@ -267,6 +325,9 @@ struct SettingsView: View {
         }
         .onChange(of: controller.modelDownloads.voiceprintInstalled) { _, _ in
             controller.refreshActiveVoiceprint()
+        }
+        .onChange(of: controller.modelDownloads.vadInstalled) { _, _ in
+            controller.refreshActiveVad()
         }
         .onChange(of: controller.voiceprint.failure) { _, message in
             if let message {
@@ -407,6 +468,15 @@ struct SettingsView: View {
         Button("Cancel") {
             downloads.cancel()
             if cancelEnrollment { controller.voiceprint.cancel() }
+        }
+    }
+
+    private func noiseGateRangeLabel(for db: Double) -> String {
+        switch db {
+        case ..<(-41): "Wide · Sensitive (> 3 m)"
+        case (-41)...(-32): "Nearby · Around 3 m (Default)"
+        case (-31)...(-24): "Desk · Within ~1 m"
+        default: "Close · Within ~0.5 m"
         }
     }
 
