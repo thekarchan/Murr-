@@ -11,10 +11,14 @@ struct MurrApp: App {
                 CommandMenu("Captions") {
                     Button(delegate.controller.phase.isListening ? "Stop Recognition" : "Start Recognition") { delegate.toggleCapture() }
                         .disabled(delegate.controller.phase.busy)
+                    Button(delegate.controller.preferences.displayMode.hidesOverlay ? "Switch to Live Captions" : "Switch to Background Transcription") {
+                        delegate.toggleDisplayMode()
+                    }
                     Button("Show or Hide Captions") { delegate.toggleOverlay() }
+                        .disabled(delegate.controller.preferences.displayMode.hidesOverlay)
                     Button("Switch Audio Source") { delegate.toggleAudioSource() }
                         .disabled(delegate.controller.phase.busy)
-                    if NSScreen.screens.count > 1 {
+                    if !delegate.controller.preferences.displayMode.hidesOverlay, NSScreen.screens.count > 1 {
                         Button("Move Captions to Next Display") { delegate.moveOverlay() }
                     }
                     if delegate.controller.phase.isListening {
@@ -95,6 +99,14 @@ final class MurrAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
                 || old.captionMode != new.captionMode || old.translates != new.translates {
                 self.overlay.apply()
             }
+            if old.displayMode != new.displayMode {
+                if !new.displayMode.hidesOverlay {
+                    self.userHidden = false
+                }
+                self.manualShowOverride = false
+                self.updateStatusIcon()
+                self.syncOverlayVisibility()
+            }
             if old.hideWhenPaused != new.hideWhenPaused {
                 if !new.hideWhenPaused {
                     self.userHidden = false
@@ -152,6 +164,8 @@ final class MurrAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
                     self.showOnboarding()
                 }
             }
+        } else if controller.preferences.displayMode.hidesOverlay {
+            showArchive()
         } else if !overlay.visible {
             revealOverlay()
         } else if !hasVisibleWindows {
@@ -189,10 +203,15 @@ final class MurrAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         add(controller.phase.isListening ? "Stop Recognition" : "Start Recognition",
             icon: controller.phase.isListening ? "stop.fill" : "play.fill",
             selector: controller.phase.busy ? nil : #selector(toggleCapture), shortcut: .capture, to: menu)
-        add(overlay.visible ? "Hide Captions" : "Show Captions",
-            icon: "captions.bubble", selector: #selector(toggleOverlay), shortcut: .visibility, to: menu)
-        if overlay.visible, NSScreen.screens.count > 1 {
-            add("Move Captions to Next Display", icon: "display.2", selector: #selector(moveOverlay), to: menu)
+        let background = add("Background Transcription", icon: "eye.slash",
+                             selector: #selector(toggleDisplayMode), shortcut: .backgroundMode, to: menu)
+        background.state = controller.preferences.displayMode.hidesOverlay ? .on : .off
+        if !controller.preferences.displayMode.hidesOverlay {
+            add(overlay.visible ? "Hide Captions" : "Show Captions",
+                icon: "captions.bubble", selector: #selector(toggleOverlay), shortcut: .visibility, to: menu)
+            if overlay.visible, NSScreen.screens.count > 1 {
+                add("Move Captions to Next Display", icon: "display.2", selector: #selector(moveOverlay), to: menu)
+            }
         }
         if controller.phase.isListening {
             add("New Archive", icon: "plus.square", selector: #selector(splitArchive), shortcut: .newArchive, to: menu)
@@ -241,16 +260,39 @@ final class MurrAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     }
 
     private func updateStatusIcon() {
+        let background = controller.preferences.displayMode.hidesOverlay
         let visual: StatusIconVisual
         switch controller.phase {
-        case .idle: visual = .init(description: "Murr, recognition stopped", hasErrorDot: false, dimmed: false, recording: false)
+        case .idle:
+            visual = .init(
+                description: background ? "Murr, background transcription stopped" : "Murr, recognition stopped",
+                hasErrorDot: false, dimmed: false, recording: false
+            )
         case .listening:
             visual = controller.isWorking
-                ? .init(description: "Murr, capturing audio", hasErrorDot: false, dimmed: false, recording: true)
-                : .init(description: "Murr, standby — waiting for playback", hasErrorDot: false, dimmed: false, recording: false)
-        case .starting: visual = .init(description: "Murr, starting recognition", hasErrorDot: false, dimmed: true, recording: false)
-        case .stopping: visual = .init(description: "Murr, saving captions", hasErrorDot: false, dimmed: true, recording: false)
-        case .failed: visual = .init(description: "Murr, recognition needs attention", hasErrorDot: true, dimmed: false, recording: false)
+                ? .init(
+                    description: background ? "Murr, transcribing in background" : "Murr, capturing audio",
+                    hasErrorDot: false, dimmed: false, recording: true
+                )
+                : .init(
+                    description: background ? "Murr, background transcription — waiting for playback" : "Murr, standby — waiting for playback",
+                    hasErrorDot: false, dimmed: false, recording: false
+                )
+        case .starting:
+            visual = .init(
+                description: background ? "Murr, starting background transcription" : "Murr, starting recognition",
+                hasErrorDot: false, dimmed: true, recording: false
+            )
+        case .stopping:
+            visual = .init(
+                description: background ? "Murr, saving transcript" : "Murr, saving captions",
+                hasErrorDot: false, dimmed: true, recording: false
+            )
+        case .failed:
+            visual = .init(
+                description: background ? "Murr, background transcription needs attention" : "Murr, recognition needs attention",
+                hasErrorDot: true, dimmed: false, recording: false
+            )
         }
         guard visual != lastStatusVisual, let item = statusItem, let button = item.button else { return }
         lastStatusVisual = visual
@@ -355,6 +397,7 @@ final class MurrAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         case .newArchive: splitArchive()
         case .pin: togglePin()
         case .switchSource: toggleAudioSource()
+        case .backgroundMode: toggleDisplayMode()
         }
     }
 
@@ -363,7 +406,11 @@ final class MurrAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     @objc private func togglePin() { controller.preferences.pinned.toggle() }
     @objc fileprivate func toggleAudioSource() { controller.toggleAudioSource() }
     @objc fileprivate func moveOverlay() { overlay.moveToNextDisplay() }
+    @objc fileprivate func toggleDisplayMode() {
+        controller.preferences.displayMode = controller.preferences.displayMode.hidesOverlay ? .overlay : .background
+    }
     @objc fileprivate func toggleOverlay() {
+        guard !controller.preferences.displayMode.hidesOverlay else { return }
         if overlay.visible {
             userHidden = true
             manualShowOverride = false
@@ -374,6 +421,7 @@ final class MurrAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     }
 
     private func revealOverlay() {
+        guard !controller.preferences.displayMode.hidesOverlay else { return }
         userHidden = false
         if controller.preferences.hideWhenPaused {
             if controller.live.hasCaptions, controller.phase.isListening {
@@ -396,18 +444,14 @@ final class MurrAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
             manualShowOverride = false
         }
 
-        let shouldShow: Bool
-        if userHidden {
-            shouldShow = false
-        } else if live.persistentNotice != nil {
-            shouldShow = true
-        } else if !controller.preferences.hideWhenPaused {
-            shouldShow = true
-        } else if manualShowOverride {
-            shouldShow = true
-        } else {
-            shouldShow = !inStandby
-        }
+        let shouldShow = OverlayVisibilityPolicy.shouldShow(
+            displayMode: controller.preferences.displayMode,
+            userHidden: userHidden,
+            hasPersistentNotice: live.persistentNotice != nil,
+            hideWhenPaused: controller.preferences.hideWhenPaused,
+            manualShowOverride: manualShowOverride,
+            inStandby: inStandby
+        )
 
         if shouldShow {
             if !overlay.visible {

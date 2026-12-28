@@ -25,6 +25,23 @@ enum CaptionMode: String, Codable, CaseIterable, Identifiable {
     var id: Self { self }
 }
 
+enum DisplayMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case overlay = "Live Captions"
+    case background = "Background Transcription"
+
+    var id: Self { self }
+    var hidesOverlay: Bool { self == .background }
+
+    var summary: String {
+        switch self {
+        case .overlay:
+            "Show live captions on the desktop while saving transcripts to Archives."
+        case .background:
+            "Hide desktop captions and mascot while transcribing audio in the background to Archives."
+        }
+    }
+}
+
 enum SpeechEngine: String, Codable, CaseIterable, Identifiable, Sendable {
     case automatic = "Automatic", apple = "Apple Speech", senseVoice = "SenseVoice", whisper = "Whisper"
     var id: Self { self }

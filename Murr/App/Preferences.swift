@@ -61,7 +61,7 @@ struct ColorValue: Codable, Equatable {
 }
 
 enum ShortcutAction: Int, Identifiable, CaseIterable, Codable {
-    case capture = 1, visibility, newArchive, pin, switchSource
+    case capture = 1, visibility, newArchive, pin, switchSource, backgroundMode
     var id: Self { self }
     var label: String {
         switch self {
@@ -70,6 +70,7 @@ enum ShortcutAction: Int, Identifiable, CaseIterable, Codable {
         case .newArchive: "New Archive"
         case .pin: "Toggle Always on Top"
         case .switchSource: "Switch Audio Source"
+        case .backgroundMode: "Toggle Background Transcription"
         }
     }
     var standard: HotKey {
@@ -80,6 +81,7 @@ enum ShortcutAction: Int, Identifiable, CaseIterable, Codable {
         case .newArchive: key = kVK_ANSI_N
         case .pin: key = kVK_ANSI_P
         case .switchSource: key = kVK_ANSI_S
+        case .backgroundMode: key = kVK_ANSI_B
         }
         return HotKey(code: UInt32(key), modifiers: UInt32(controlKey | optionKey))
     }
@@ -148,6 +150,7 @@ struct HotKey: Equatable, Codable {
 struct Preferences: Codable, Equatable {
     var mode = InputMode.system
     var microphoneUID: String?
+    var displayMode = DisplayMode.overlay
     var pinned = true
     var hideWhenPaused = false
     var captionMode = CaptionMode.bilingual
@@ -163,7 +166,7 @@ struct Preferences: Codable, Equatable {
     var shortcuts: [ShortcutAction: HotKey] = [:]
 
     private enum CodingKeys: String, CodingKey {
-        case mode, microphoneUID, pinned, hideWhenPaused, captionMode, appearance
+        case mode, microphoneUID, displayMode, pinned, hideWhenPaused, captionMode, appearance
         case sourceLanguage, targetLanguage, translates, languageNotices
         case engine, model, lowLatency, voiceprintEnabled, shortcuts
     }
@@ -174,6 +177,7 @@ struct Preferences: Codable, Equatable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         mode = (try? container.decodeIfPresent(InputMode.self, forKey: .mode)) ?? .system
         microphoneUID = try? container.decodeIfPresent(String.self, forKey: .microphoneUID)
+        displayMode = (try? container.decodeIfPresent(DisplayMode.self, forKey: .displayMode)) ?? .overlay
         pinned = (try? container.decodeIfPresent(Bool.self, forKey: .pinned)) ?? true
         hideWhenPaused = (try? container.decodeIfPresent(Bool.self, forKey: .hideWhenPaused)) ?? false
         captionMode = (try? container.decodeIfPresent(CaptionMode.self, forKey: .captionMode)) ?? .bilingual
@@ -194,4 +198,32 @@ struct Preferences: Codable, Equatable {
     var recognition: RecognitionOptions { RecognitionOptions(language: sourceLanguage, engine: engine, model: model, lowLatency: lowLatency) }
     var translation: TranslationOptions { TranslationOptions(enabled: translates, source: sourceLanguage, target: targetLanguage) }
     func hotKey(_ action: ShortcutAction) -> HotKey { shortcuts[action] ?? action.standard }
+}
+
+enum OverlayVisibilityPolicy {
+    static func shouldShow(
+        displayMode: DisplayMode,
+        userHidden: Bool,
+        hasPersistentNotice: Bool,
+        hideWhenPaused: Bool,
+        manualShowOverride: Bool,
+        inStandby: Bool
+    ) -> Bool {
+        if displayMode.hidesOverlay {
+            return false
+        }
+        if userHidden {
+            return false
+        }
+        if hasPersistentNotice {
+            return true
+        }
+        if !hideWhenPaused {
+            return true
+        }
+        if manualShowOverride {
+            return true
+        }
+        return !inStandby
+    }
 }

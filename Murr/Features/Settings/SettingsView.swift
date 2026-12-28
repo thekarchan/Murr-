@@ -92,9 +92,20 @@ struct SettingsView: View {
                         } catch { failure = error.localizedDescription }
                     }
             }
+            Section {
+                Picker("Mode", selection: $controller.preferences.displayMode) {
+                    ForEach(DisplayMode.allCases) { Text($0.rawValue).tag($0) }
+                }
+            } header: {
+                Text("Display Mode")
+            } footer: {
+                Text(controller.preferences.displayMode.summary)
+            }
             Section("Caption Window") {
                 Toggle("Always on Top", isOn: $controller.preferences.pinned)
+                    .disabled(controller.preferences.displayMode.hidesOverlay)
                 Toggle("Hide on Desktop When Paused", isOn: $controller.preferences.hideWhenPaused)
+                    .disabled(controller.preferences.displayMode.hidesOverlay)
             }
             Section("Global Shortcuts") {
                 ForEach(ShortcutAction.allCases) { action in

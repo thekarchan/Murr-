@@ -258,6 +258,7 @@ func preferencesResilientDecodingClampsOutOfRangeValues(seed: Int) throws {
     """
     let decoded = try JSONDecoder().decode(Preferences.self, from: Data(json.utf8))
     #expect(decoded.mode == .system)
+    #expect(decoded.displayMode == .overlay)
     #expect(decoded.pinned == false)
     #expect(decoded.sourceLanguage == "ja-JP")
     #expect(decoded.appearance.originalSize == 10)
@@ -265,4 +266,9 @@ func preferencesResilientDecodingClampsOutOfRangeValues(seed: Int) throws {
     #expect(decoded.appearance.originalOpacity == 1)
     #expect(decoded.appearance.backgroundOpacity == 0)
     #expect(decoded.appearance.lines == 1)
+
+    var backgroundPrefs = Preferences()
+    backgroundPrefs.displayMode = .background
+    let roundTrip = try JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(backgroundPrefs))
+    #expect(roundTrip.displayMode == .background)
 }

@@ -176,3 +176,50 @@ func mascotQuipsFollowTargetLanguage() {
         }
     }
 }
+
+@Test
+func backgroundTranscriptionModeNeverShowsOverlay() {
+    for userHidden in [false, true] {
+        for hasPersistentNotice in [false, true] {
+            for hideWhenPaused in [false, true] {
+                for manualShowOverride in [false, true] {
+                    for inStandby in [false, true] {
+                        #expect(!OverlayVisibilityPolicy.shouldShow(
+                            displayMode: .background,
+                            userHidden: userHidden,
+                            hasPersistentNotice: hasPersistentNotice,
+                            hideWhenPaused: hideWhenPaused,
+                            manualShowOverride: manualShowOverride,
+                            inStandby: inStandby
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    #expect(OverlayVisibilityPolicy.shouldShow(
+        displayMode: .overlay,
+        userHidden: false,
+        hasPersistentNotice: false,
+        hideWhenPaused: false,
+        manualShowOverride: false,
+        inStandby: true
+    ))
+    #expect(!OverlayVisibilityPolicy.shouldShow(
+        displayMode: .overlay,
+        userHidden: false,
+        hasPersistentNotice: false,
+        hideWhenPaused: true,
+        manualShowOverride: false,
+        inStandby: true
+    ))
+    #expect(OverlayVisibilityPolicy.shouldShow(
+        displayMode: .overlay,
+        userHidden: false,
+        hasPersistentNotice: true,
+        hideWhenPaused: true,
+        manualShowOverride: false,
+        inStandby: true
+    ))
+}
