@@ -16,7 +16,6 @@ struct CaptionOverlay: View {
     @State private var compactDisplayed = true
     @State private var peekCollapseTask: Task<Void, Never>?
     @State private var editingSpeaker: EditingSpeaker?
-    @State private var editingSpeakerName = ""
     @FocusState private var focused: Control?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -237,8 +236,7 @@ struct CaptionOverlay: View {
                                         draftHandoff: live.draftHandoff(for: caption.id),
                                         translationDraftHandoff: live.translationDraftHandoff(for: caption.id),
                                         isEditingSpeaker: isEditingThisSpeaker,
-                                        editingSpeakerName: $editingSpeakerName,
-                                        enrolledSpeakerNames: controller.voiceprint.speakers.map(\.name),
+                                        enrolledSpeakerNames: availableSpeakerNames(live: live),
                                         onBeginEditSpeaker: { label in
                                             beginSpeakerEdit(captionID: caption.id, label: label)
                                         },
@@ -246,7 +244,9 @@ struct CaptionOverlay: View {
                                             commitSpeakerEdit(newName)
                                         },
                                         onCancelSpeaker: {
-                                            cancelSpeakerEdit()
+                                            if editingSpeaker?.captionID == caption.id {
+                                                cancelSpeakerEdit()
+                                            }
                                         })
                                 .id(caption.id)
                         }
@@ -382,10 +382,30 @@ struct CaptionOverlay: View {
         }
     }
 
+    private func availableSpeakerNames(live: LiveCaptions) -> [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        for name in controller.voiceprint.speakers.map(\.name) {
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if seen.insert(trimmed.lowercased()).inserted {
+                result.append(trimmed)
+            }
+        }
+        for caption in live.captions {
+            guard let name = caption.speaker?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !name.isEmpty,
+                  !name.hasPrefix("Speaker ") else { continue }
+            if seen.insert(name.lowercased()).inserted {
+                result.append(name)
+            }
+        }
+        return result
+    }
+
     private func beginSpeakerEdit(captionID: UUID, label: String) {
         peekCollapseTask?.cancel()
         editingSpeaker = EditingSpeaker(captionID: captionID, originalLabel: label)
-        editingSpeakerName = label.hasPrefix("Speaker ") ? "" : label
         controller.live.setEditingSpeaker(true)
         onBeginTextEditing()
     }
@@ -393,7 +413,6 @@ struct CaptionOverlay: View {
     private func cancelSpeakerEdit() {
         guard editingSpeaker != nil else { return }
         editingSpeaker = nil
-        editingSpeakerName = ""
         controller.live.setEditingSpeaker(false)
     }
 
@@ -578,7 +597,6 @@ struct CaptionText: View {
     var draftHandoff: String? = nil
     var translationDraftHandoff: String? = nil
     var isEditingSpeaker: Bool = false
-    var editingSpeakerName: Binding<String>? = nil
     var enrolledSpeakerNames: [String] = []
     var onBeginEditSpeaker: ((String) -> Void)? = nil
     var onCommitSpeaker: ((String) -> Void)? = nil
@@ -591,8 +609,7 @@ struct CaptionText: View {
                     speaker: speaker,
                     fontSize: max(10, min(13, appearance.originalSize * 0.55)),
                     isEditing: isEditingSpeaker,
-                    draftName: editingSpeakerName,
-                    enrolledNames: enrolledSpeakerNames,
+                    availableNames: enrolledSpeakerNames,
                     onBeginEdit: onBeginEditSpeaker,
                     onCommit: onCommitSpeaker,
                     onCancel: onCancelSpeaker
@@ -632,114 +649,236 @@ private struct SpeakerOverlayBadge: View {
     let speaker: String
     let fontSize: CGFloat
     let isEditing: Bool
-    let draftName: Binding<String>?
-    let enrolledNames: [String]
+    let availableNames: [String]
     let onBeginEdit: ((String) -> Void)?
     let onCommit: ((String) -> Void)?
     let onCancel: (() -> Void)?
 
     @State private var hovering = false
-    @FocusState private var fieldFocused: Bool
 
     private var tint: Color { SpeakerAppearance.color(for: speaker) }
 
-    private func suggestions(for query: String) -> [String] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let filtered = enrolledNames.filter { name in
-            trimmed.isEmpty || name.localizedCaseInsensitiveContains(trimmed)
-        }
-        return Array(filtered.prefix(4))
+    private var popoverPresented: Binding<Bool> {
+        Binding(
+            get: { isEditing },
+            set: { presented in
+                if !presented {
+                    onCancel?()
+                }
+            }
+        )
     }
 
     var body: some View {
-        if isEditing, let draftName {
-            let trimmed = draftName.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            let matches = suggestions(for: draftName.wrappedValue)
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 5) {
-                    TextField("Name speaker…", text: draftName)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: fontSize, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(minWidth: 88, idealWidth: 120, maxWidth: 170)
-                        .focused($fieldFocused)
-                        .onSubmit {
-                            onCommit?(draftName.wrappedValue)
-                        }
-                        .onExitCommand {
-                            onCancel?()
-                        }
+        let interactive = onBeginEdit != nil
+        Button {
+            if isEditing {
+                onCancel?()
+            } else {
+                onBeginEdit?(speaker)
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Text(speaker)
+                    .font(.system(size: fontSize, weight: .semibold))
+                if interactive {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: max(7, fontSize - 3.5), weight: .bold))
+                        .opacity(isEditing || hovering ? 0.9 : 0.55)
+                }
+            }
+            .foregroundStyle(tint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(
+                tint.opacity(isEditing ? 0.34 : (hovering && interactive ? 0.30 : 0.20)),
+                in: Capsule()
+            )
+            .overlay {
+                if isEditing {
+                    Capsule().strokeBorder(tint.opacity(0.75), lineWidth: 1)
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(!interactive)
+        .textSelection(.disabled)
+        .onHover { hovering = $0 }
+        .help("Select or create speaker")
+        .popover(isPresented: popoverPresented, arrowEdge: .bottom) {
+            SpeakerPickerPopover(
+                currentSpeaker: speaker,
+                existingNames: availableNames,
+                onSelect: { selected in
+                    onCommit?(selected)
+                },
+                onCancel: {
+                    onCancel?()
+                }
+            )
+        }
+    }
+}
 
+private struct SpeakerPickerPopover: View {
+    let currentSpeaker: String
+    let existingNames: [String]
+    let onSelect: (String) -> Void
+    let onCancel: () -> Void
+
+    @State private var query = ""
+    @State private var hoveredItem: String?
+    @FocusState private var searchFocused: Bool
+
+    private var trimmedQuery: String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var filteredNames: [String] {
+        guard !trimmedQuery.isEmpty else { return existingNames }
+        return existingNames.filter { $0.localizedCaseInsensitiveContains(trimmedQuery) }
+    }
+
+    private var exactMatch: String? {
+        guard !trimmedQuery.isEmpty else { return nil }
+        return existingNames.first { $0.caseInsensitiveCompare(trimmedQuery) == .orderedSame }
+    }
+
+    private var canCreate: Bool {
+        !trimmedQuery.isEmpty && exactMatch == nil
+    }
+
+    private func submitQuery() {
+        guard !trimmedQuery.isEmpty else { return }
+        onSelect(exactMatch ?? trimmedQuery)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+
+                TextField("Search or new speaker…", text: $query)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .focused($searchFocused)
+                    .onSubmit {
+                        submitQuery()
+                    }
+                    .onExitCommand {
+                        onCancel()
+                    }
+
+                if !query.isEmpty {
                     Button {
-                        onCommit?(draftName.wrappedValue)
+                        query = ""
                     } label: {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: max(9, fontSize - 2), weight: .bold))
-                            .foregroundStyle(trimmed.isEmpty ? .white.opacity(0.35) : tint)
-                            .frame(width: 16, height: 16)
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
-                    .disabled(trimmed.isEmpty)
-                    .help("Save name & voiceprint")
-
-                    Button {
-                        onCancel?()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: max(8, fontSize - 2.5), weight: .bold))
-                            .foregroundStyle(.white.opacity(0.65))
-                            .frame(width: 16, height: 16)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Cancel")
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(.black.opacity(0.65), in: Capsule())
-                .overlay {
-                    Capsule().strokeBorder(tint.opacity(0.85), lineWidth: 1)
-                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
 
-                if !matches.isEmpty {
-                    HStack(spacing: 4) {
-                        ForEach(matches, id: \.self) { existing in
-                            let chipTint = SpeakerAppearance.color(for: existing)
+            if !filteredNames.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(filteredNames, id: \.self) { name in
+                            let rowTint = SpeakerAppearance.color(for: name)
+                            let isCurrent = name.caseInsensitiveCompare(currentSpeaker) == .orderedSame
+                            let isHovered = hoveredItem == name
                             Button {
-                                onCommit?(existing)
+                                onSelect(name)
                             } label: {
-                                Text(existing)
-                                    .font(.system(size: max(9, fontSize - 1), weight: .medium))
-                                    .foregroundStyle(chipTint)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1.5)
-                                    .background(chipTint.opacity(0.18), in: Capsule())
+                                HStack(spacing: 7) {
+                                    Circle()
+                                        .fill(rowTint)
+                                        .frame(width: 7, height: 7)
+                                    Text(name)
+                                        .font(.system(size: 12, weight: isCurrent ? .semibold : .regular))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 8)
+                                    if isCurrent {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(rowTint)
+                                    }
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    isHovered ? AnyShapeStyle(.quaternary.opacity(0.8)) : AnyShapeStyle(.clear),
+                                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                )
+                                .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                             }
                             .buttonStyle(.plain)
-                            .help("Merge voiceprint into \(existing)")
+                            .onHover { hovering in
+                                hoveredItem = hovering ? name : (hoveredItem == name ? nil : hoveredItem)
+                            }
                         }
                     }
                 }
+                .frame(maxHeight: 180)
+                .fixedSize(horizontal: false, vertical: filteredNames.count <= 6)
+            } else if !canCreate {
+                Text("Type a name to create a speaker")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
             }
-            .textSelection(.disabled)
-            .onAppear {
-                DispatchQueue.main.async {
-                    fieldFocused = true
+
+            if canCreate {
+                if !filteredNames.isEmpty {
+                    Divider()
+                }
+                let newTint = SpeakerAppearance.color(for: trimmedQuery)
+                let createKey = "__create__"
+                let isHovered = hoveredItem == createKey
+                Button {
+                    onSelect(trimmedQuery)
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(newTint)
+                        Text("Create “\(trimmedQuery)”")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        isHovered ? AnyShapeStyle(.quaternary.opacity(0.8)) : AnyShapeStyle(.clear),
+                        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .onHover { hovering in
+                    hoveredItem = hovering ? createKey : (hoveredItem == createKey ? nil : hoveredItem)
                 }
             }
-        } else {
-            Text(speaker)
-                .font(.system(size: fontSize, weight: .semibold))
-                .foregroundStyle(tint)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 1.5)
-                .background(tint.opacity(hovering && onBeginEdit != nil ? 0.30 : 0.20), in: Capsule())
-                .contentShape(Capsule())
-                .textSelection(.disabled)
-                .onHover { hovering = $0 }
-                .onTapGesture(count: 2) {
-                    onBeginEdit?(speaker)
-                }
-                .help("Double-click to name speaker & save voiceprint")
+        }
+        .padding(8)
+        .frame(width: 220)
+        .onAppear {
+            DispatchQueue.main.async {
+                searchFocused = true
+            }
         }
     }
 }

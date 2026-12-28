@@ -1038,7 +1038,9 @@ private final class FloatingCaptionPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { !isFloatingPanel }
 
-    private var isEditingText: Bool { firstResponder is NSTextView }
+    private var isEditingText: Bool {
+        firstResponder is NSTextView || NSApp.keyWindow?.firstResponder is NSTextView
+    }
 
     var isSpaceDragging: Bool { dragStart?.isSpaceDrag == true }
 
