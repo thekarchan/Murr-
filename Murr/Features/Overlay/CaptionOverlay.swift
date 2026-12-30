@@ -728,7 +728,6 @@ private struct SpeakerPickerPopover: View {
     let onCancel: () -> Void
 
     @State private var query = ""
-    @State private var hoveredItem: String?
     @FocusState private var searchFocused: Bool
 
     private var trimmedQuery: String {
@@ -793,7 +792,6 @@ private struct SpeakerPickerPopover: View {
                         ForEach(filteredNames, id: \.self) { name in
                             let rowTint = SpeakerAppearance.color(for: name)
                             let isCurrent = name.caseInsensitiveCompare(currentSpeaker) == .orderedSame
-                            let isHovered = hoveredItem == name
                             Button {
                                 onSelect(name)
                             } label: {
@@ -812,19 +810,8 @@ private struct SpeakerPickerPopover: View {
                                             .foregroundStyle(rowTint)
                                     }
                                 }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(
-                                    isHovered ? AnyShapeStyle(.quaternary.opacity(0.8)) : AnyShapeStyle(.clear),
-                                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                )
-                                .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                             }
-                            .buttonStyle(.plain)
-                            .onHover { hovering in
-                                hoveredItem = hovering ? name : (hoveredItem == name ? nil : hoveredItem)
-                            }
+                            .buttonStyle(SpeakerOptionStyle())
                         }
                     }
                 }
@@ -843,8 +830,6 @@ private struct SpeakerPickerPopover: View {
                     Divider()
                 }
                 let newTint = SpeakerAppearance.color(for: trimmedQuery)
-                let createKey = "__create__"
-                let isHovered = hoveredItem == createKey
                 Button {
                     onSelect(trimmedQuery)
                 } label: {
@@ -858,19 +843,8 @@ private struct SpeakerPickerPopover: View {
                             .lineLimit(1)
                         Spacer(minLength: 4)
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        isHovered ? AnyShapeStyle(.quaternary.opacity(0.8)) : AnyShapeStyle(.clear),
-                        in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                 }
-                .buttonStyle(.plain)
-                .onHover { hovering in
-                    hoveredItem = hovering ? createKey : (hoveredItem == createKey ? nil : hoveredItem)
-                }
+                .buttonStyle(SpeakerOptionStyle())
             }
         }
         .padding(8)
@@ -879,6 +853,51 @@ private struct SpeakerPickerPopover: View {
             DispatchQueue.main.async {
                 searchFocused = true
             }
+        }
+    }
+}
+
+private struct SpeakerOptionStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background { SpeakerOptionHighlight(isPressed: configuration.isPressed) }
+            .contentShape(.rect)
+    }
+}
+
+// SwiftUI can send an immediate hover exit inside the floating panel's popover.
+// Track the visible part of each row without intercepting button clicks.
+private struct SpeakerOptionHighlight: NSViewRepresentable {
+    let isPressed: Bool
+
+    func makeNSView(context: Context) -> HighlightView {
+        let view = HighlightView()
+        view.addTrackingArea(NSTrackingArea(
+            rect: .zero, options: [.mouseEnteredAndExited, .inVisibleRect, .activeAlways],
+            owner: view, userInfo: nil
+        ))
+        return view
+    }
+
+    func updateNSView(_ view: HighlightView, context: Context) {
+        view.isPressed = isPressed
+    }
+
+    final class HighlightView: NSView {
+        var isPressed = false { didSet { needsDisplay = true } }
+        private var hovering = false { didSet { needsDisplay = true } }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func mouseEntered(with event: NSEvent) { hovering = true }
+        override func mouseExited(with event: NSEvent) { hovering = false }
+
+        override func draw(_ dirtyRect: NSRect) {
+            guard hovering || isPressed else { return }
+            NSColor.controlAccentColor.withAlphaComponent(isPressed ? 0.36 : 0.22).setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: 5, yRadius: 5).fill()
         }
     }
 }
