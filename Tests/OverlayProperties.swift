@@ -178,14 +178,14 @@ func mascotQuipsFollowTargetLanguage() {
 }
 
 @Test
-func backgroundTranscriptionModeNeverShowsOverlay() {
+func disabledDesktopLiveCaptionsNeverShowsOverlay() {
     for userHidden in [false, true] {
         for hasPersistentNotice in [false, true] {
             for hideWhenPaused in [false, true] {
                 for manualShowOverride in [false, true] {
                     for inStandby in [false, true] {
                         #expect(!OverlayVisibilityPolicy.shouldShow(
-                            displayMode: .background,
+                            showLiveCaptionsOnDesktop: false,
                             userHidden: userHidden,
                             hasPersistentNotice: hasPersistentNotice,
                             hideWhenPaused: hideWhenPaused,
@@ -199,7 +199,7 @@ func backgroundTranscriptionModeNeverShowsOverlay() {
     }
 
     #expect(OverlayVisibilityPolicy.shouldShow(
-        displayMode: .overlay,
+        showLiveCaptionsOnDesktop: true,
         userHidden: false,
         hasPersistentNotice: false,
         hideWhenPaused: false,
@@ -207,7 +207,7 @@ func backgroundTranscriptionModeNeverShowsOverlay() {
         inStandby: true
     ))
     #expect(!OverlayVisibilityPolicy.shouldShow(
-        displayMode: .overlay,
+        showLiveCaptionsOnDesktop: true,
         userHidden: false,
         hasPersistentNotice: false,
         hideWhenPaused: true,
@@ -215,7 +215,7 @@ func backgroundTranscriptionModeNeverShowsOverlay() {
         inStandby: true
     ))
     #expect(OverlayVisibilityPolicy.shouldShow(
-        displayMode: .overlay,
+        showLiveCaptionsOnDesktop: true,
         userHidden: false,
         hasPersistentNotice: true,
         hideWhenPaused: true,

@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import Foundation
 import Observation
@@ -9,41 +10,102 @@ struct EnrolledSpeaker: Identifiable, Codable, Equatable, Sendable {
     var isMe: Bool
     let embeddings: [[Float]]
     let createdAt: Date
+    private let centroid: [Float]
 
     var dimension: Int { embeddings.first?.count ?? 0 }
     var sampleCount: Int { embeddings.count }
 
+    private enum CodingKeys: String, CodingKey {
+        case id, name, isMe, embeddings, createdAt
+    }
+
     init?(id: UUID = UUID(), name: String, isMe: Bool = false, embeddings: [[Float]], createdAt: Date = Date()) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let normalized = embeddings.compactMap(VoiceprintMath.normalize)
-        guard let dim = normalized.first?.count, dim > 0,
-              normalized.allSatisfy({ $0.count == dim }) else { return nil }
+        let sanitized = VoiceprintMath.sanitizeEmbeddings(embeddings)
+        guard let dim = sanitized.first?.count, dim > 0,
+              let centroid = VoiceprintMath.centroid(of: sanitized) else { return nil }
         self.id = id
         self.name = trimmed
         self.isMe = isMe
-        self.embeddings = normalized
+        self.embeddings = sanitized
         self.createdAt = createdAt
+        self.centroid = centroid
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try container.decode(UUID.self, forKey: .id)
+        let name = try container.decode(String.self, forKey: .name)
+        let isMe = (try? container.decodeIfPresent(Bool.self, forKey: .isMe)) ?? false
+        let rawEmbeddings = try container.decode([[Float]].self, forKey: .embeddings)
+        let createdAt = (try? container.decodeIfPresent(Date.self, forKey: .createdAt)) ?? Date()
+        guard let valid = Self(id: id, name: name, isMe: isMe, embeddings: rawEmbeddings, createdAt: createdAt) else {
+            throw DecodingError.dataCorruptedError(forKey: .embeddings, in: container, debugDescription: "Invalid speaker embeddings")
+        }
+        self = valid
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(name, forKey: .name)
+        try container.encode(isMe, forKey: .isMe)
+        try container.encode(embeddings, forKey: .embeddings)
+        try container.encode(createdAt, forKey: .createdAt)
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id
+            && lhs.name == rhs.name
+            && lhs.isMe == rhs.isMe
+            && lhs.embeddings == rhs.embeddings
+            && lhs.createdAt == rhs.createdAt
+    }
+
+    func centroidSimilarity(to unit: [Float]) -> Float {
+        guard unit.count == dimension else { return -1 }
+        return VoiceprintMath.dot(centroid, unit)
     }
 
     func similarity(to candidate: [Float]) -> Float {
         guard let unit = VoiceprintMath.normalize(candidate), unit.count == dimension else { return -1 }
-        var best: Float = -1
+        if embeddings.count == 1 {
+            return VoiceprintMath.dot(embeddings[0], unit)
+        }
+        let centroidScore = VoiceprintMath.dot(centroid, unit)
+        if embeddings.count == 2 {
+            return max(centroidScore, max(VoiceprintMath.dot(embeddings[0], unit), VoiceprintMath.dot(embeddings[1], unit)))
+        }
+        var top1: Float = -1
+        var top2: Float = -1
         for reference in embeddings {
             let score = VoiceprintMath.dot(reference, unit)
-            if score > best { best = score }
+            if score >= top1 {
+                top2 = top1
+                top1 = score
+            } else if score > top2 {
+                top2 = score
+            }
         }
-        if embeddings.count > 1, let centroid = VoiceprintMath.centroid(of: embeddings) {
-            let centroidScore = VoiceprintMath.dot(centroid, unit)
-            if centroidScore > best { best = centroidScore }
-        }
-        return best
+        // Blend centroid with unit-norm top-2 references to prevent norm-shrinkage score inflation on multi-sample profiles
+        // while preserving cross-channel recall when at least one anchor and the profile agree.
+        let topPair = 0.65 * top1 + 0.35 * top2
+        let calibrated = 0.45 * centroidScore + 0.55 * topPair
+        let crossChannel = min(top1, 0.50 * top1 + 0.50 * max(centroidScore, top2))
+        return max(calibrated, crossChannel)
     }
 }
 
 struct VoiceprintLibrary: Codable, Equatable, Sendable {
-    static let defaultEnrolledThreshold: Float = 0.56
-    static let defaultClusterThreshold: Float = 0.50
+    static let defaultEnrolledThreshold: Float = 0.50
+    static let defaultClusterThreshold: Float = 0.43
+
+    struct MatchResult: Equatable, Sendable {
+        let speaker: EnrolledSpeaker
+        let score: Float
+        let margin: Float
+    }
 
     var speakers: [EnrolledSpeaker]
 
@@ -78,18 +140,58 @@ struct VoiceprintLibrary: Codable, Equatable, Sendable {
 
     var hasMe: Bool { speakers.contains(where: \.isMe) }
 
-    func match(_ candidate: [Float], threshold: Float = Self.defaultEnrolledThreshold) -> EnrolledSpeaker? {
-        guard let unit = VoiceprintMath.normalize(candidate) else { return nil }
+    func matchBest(
+        _ candidate: [Float],
+        threshold: Float = Self.defaultEnrolledThreshold,
+        activeSpeaker: String? = nil,
+        voicedDuration: Double = 1.5,
+        sessionCentroids: [String: [Float]] = [:]
+    ) -> MatchResult? {
+        guard !speakers.isEmpty, let unit = VoiceprintMath.normalize(candidate) else { return nil }
         var bestSpeaker: EnrolledSpeaker?
-        var bestScore: Float = threshold
-        for speaker in speakers {
-            let score = speaker.similarity(to: unit)
-            if score >= bestScore {
+        var bestScore: Float = -1
+        var secondBestScore: Float = -1
+
+        for speaker in speakers where speaker.dimension == unit.count {
+            let permanentScore = speaker.similarity(to: unit)
+            var score = permanentScore
+            if permanentScore >= 0.30,
+               let adapted = sessionCentroids[speaker.name],
+               adapted.count == unit.count {
+                let adaptedScore = 0.88 * VoiceprintMath.dot(adapted, unit)
+                if adaptedScore > score {
+                    score = adaptedScore
+                }
+            }
+            if score > bestScore {
+                secondBestScore = bestScore
                 bestScore = score
                 bestSpeaker = speaker
+            } else if score > secondBestScore {
+                secondBestScore = score
             }
         }
-        return bestSpeaker
+
+        guard let bestSpeaker else { return nil }
+        let hasCompetitor = speakers.count > 1 && secondBestScore > -0.5
+        let margin = hasCompetitor ? (bestScore - secondBestScore) : (bestScore - 0.25)
+
+        let confidentDirect = bestScore >= threshold
+            && (!hasCompetitor || margin >= 0.045 || bestScore >= threshold + 0.08)
+        let clearMedium = voicedDuration >= 0.70
+            && bestScore >= threshold - 0.045
+            && margin >= 0.11
+        let isContinuing = activeSpeaker.map { $0.caseInsensitiveCompare(bestSpeaker.name) == .orderedSame } ?? false
+        let turnContinuation = isContinuing
+            && bestScore >= threshold - 0.08
+            && margin >= 0.09
+
+        guard confidentDirect || clearMedium || turnContinuation else { return nil }
+        return MatchResult(speaker: bestSpeaker, score: bestScore, margin: margin)
+    }
+
+    func match(_ candidate: [Float], threshold: Float = Self.defaultEnrolledThreshold) -> EnrolledSpeaker? {
+        matchBest(candidate, threshold: threshold)?.speaker
     }
 
     mutating func upsert(_ speaker: EnrolledSpeaker) {
@@ -115,19 +217,34 @@ struct VoiceprintLibrary: Codable, Equatable, Sendable {
             (effectiveIsMe && $0.isMe) || $0.name.caseInsensitiveCompare(trimmed) == .orderedSame
         }) {
             let existing = speakers[index]
-            let compatible = normalized.filter { $0.count == existing.dimension }
+            let compatible = normalized.filter { candidate in
+                guard candidate.count == existing.dimension else { return false }
+                let ownScore = existing.similarity(to: candidate)
+                for (otherIndex, other) in speakers.enumerated() where otherIndex != index && other.dimension == candidate.count {
+                    let otherScore = other.similarity(to: candidate)
+                    if otherScore >= 0.48 && otherScore > ownScore + 0.10 {
+                        return false
+                    }
+                }
+                return true
+            }
             guard !compatible.isEmpty else { return }
-            let combined = Array((existing.embeddings + compatible).suffix(max(1, maxEmbeddings)))
+            let combined = VoiceprintMath.sanitizeEmbeddings(
+                existing.embeddings + compatible,
+                maxCount: max(1, maxEmbeddings)
+            )
             if let merged = EnrolledSpeaker(id: existing.id, name: existing.name, isMe: existing.isMe || effectiveIsMe,
                                             embeddings: combined, createdAt: Date()) {
                 speakers[index] = merged
             }
-        } else if let created = EnrolledSpeaker(name: trimmed, isMe: effectiveIsMe,
-                                                embeddings: Array(normalized.suffix(max(1, maxEmbeddings)))) {
-            if effectiveIsMe {
-                speakers.insert(created, at: 0)
-            } else {
-                speakers.append(created)
+        } else {
+            let sanitized = VoiceprintMath.sanitizeEmbeddings(normalized, maxCount: max(1, maxEmbeddings))
+            if let created = EnrolledSpeaker(name: trimmed, isMe: effectiveIsMe, embeddings: sanitized) {
+                if effectiveIsMe {
+                    speakers.insert(created, at: 0)
+                } else {
+                    speakers.append(created)
+                }
             }
         }
     }
@@ -138,6 +255,8 @@ struct VoiceprintLibrary: Codable, Equatable, Sendable {
 }
 
 enum VoiceprintMath {
+    static let duplicateSimilarityThreshold: Float = 0.985
+
     static func normalize(_ vector: [Float]) -> [Float]? {
         guard !vector.isEmpty else { return nil }
         var sum: Double = 0
@@ -170,6 +289,163 @@ enum VoiceprintMath {
             }
         }
         return normalize(mean)
+    }
+
+    static func weightedCentroid(of vectors: [[Float]], weights: [Float]) -> [Float]? {
+        guard let first = vectors.first, vectors.count == weights.count else { return centroid(of: vectors) }
+        var mean = [Float](repeating: 0, count: first.count)
+        for (vector, rawWeight) in zip(vectors, weights) {
+            guard vector.count == first.count else { return nil }
+            let weight = rawWeight.isFinite && rawWeight > 0 ? rawWeight : 1.0
+            for index in mean.indices {
+                mean[index] += vector[index] * weight
+            }
+        }
+        return normalize(mean)
+    }
+
+    /// Deduplicates near-identical vectors, prunes isolated noise outliers when a coherent speaker core exists,
+    /// and preserves initial enrollment anchors alongside recent samples when capping capacity.
+    static func sanitizeEmbeddings(_ vectors: [[Float]], maxCount: Int? = nil) -> [[Float]] {
+        let normalized = vectors.compactMap(normalize)
+        guard let dim = normalized.first?.count, dim > 0 else { return [] }
+        var unique: [[Float]] = []
+        unique.reserveCapacity(normalized.count)
+        for vector in normalized where vector.count == dim {
+            if !unique.contains(where: { dot($0, vector) >= duplicateSimilarityThreshold }) {
+                unique.append(vector)
+            }
+        }
+
+        if unique.count >= 3 {
+            var nearestPeerScores = [Float](repeating: -1, count: unique.count)
+            var bestPeerScore: Float = -1
+            for i in unique.indices {
+                var top1: Float = -1
+                for j in unique.indices where i != j {
+                    let s = dot(unique[i], unique[j])
+                    if s > top1 {
+                        top1 = s
+                    }
+                }
+                nearestPeerScores[i] = top1
+                if top1 > bestPeerScore {
+                    bestPeerScore = top1
+                }
+            }
+            if bestPeerScore >= 0.45 {
+                let filtered = zip(unique, nearestPeerScores).compactMap { vector, score in
+                    score >= 0.18 ? vector : nil
+                }
+                if !filtered.isEmpty {
+                    unique = filtered
+                }
+            }
+        }
+
+        if let maxCount, maxCount > 0, unique.count > maxCount {
+            let anchorCount = min(3, maxCount / 2)
+            if anchorCount > 0 {
+                let anchors = Array(unique.prefix(anchorCount))
+                let tail = Array(unique.suffix(maxCount - anchorCount))
+                unique = anchors + tail
+            } else {
+                unique = Array(unique.suffix(maxCount))
+            }
+        }
+        return unique
+    }
+}
+
+enum VoiceprintAudio {
+    struct Prepared: Sendable {
+        let samples: [Float]
+        let voicedDuration: Double
+    }
+
+    static let frameSamples = 320 // 20 ms at 16 kHz
+    static let minimumInputSamples = 8_000 // 0.50 s raw input minimum
+    static let minimumVoicedSamples = 8_320 // 0.52 s of voiced speech frames
+    static let minimumTrimmedSamples = 8_960 // 0.56 s contiguous speech span
+
+    /// Removes DC offset, trims leading/trailing silence while preserving contiguous phase for STFT/Fbank,
+    /// verifies sufficient voiced energy, and boosts very quiet far-field speech above numerical floor.
+    static func prepare(samples: [Float]) -> Prepared? {
+        guard samples.count >= minimumInputSamples else { return nil }
+        var sum: Double = 0
+        for sample in samples {
+            guard sample.isFinite else { return nil }
+            sum += Double(sample)
+        }
+        let mean = Float(sum / Double(samples.count))
+        var centered = [Float](repeating: 0, count: samples.count)
+        var negMean = -mean
+        samples.withUnsafeBufferPointer { src in
+            centered.withUnsafeMutableBufferPointer { dst in
+                if let sBase = src.baseAddress, let dBase = dst.baseAddress {
+                    vDSP_vsadd(sBase, 1, &negMean, dBase, 1, vDSP_Length(samples.count))
+                }
+            }
+        }
+
+        let frameCount = centered.count / frameSamples
+        guard frameCount > 0 else { return nil }
+        var frameRMS = [Float](repeating: 0, count: frameCount)
+        centered.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            for index in 0..<frameCount {
+                var rms: Float = 0
+                vDSP_rmsqv(base.advanced(by: index * frameSamples), 1, &rms, vDSP_Length(frameSamples))
+                frameRMS[index] = rms
+            }
+        }
+
+        let sortedRMS = frameRMS.sorted()
+        let noiseFloor = sortedRMS[Int(Double(frameCount - 1) * 0.10)]
+        let speechLevel = sortedRMS[Int(Double(frameCount - 1) * 0.90)]
+        guard speechLevel >= 0.0003 else { return nil }
+
+        let gate = max(Float(0.00025), noiseFloor * 1.75, speechLevel * 0.09)
+        var firstVoiced: Int?
+        var lastVoiced: Int?
+        var voicedFrames = 0
+        for (index, rms) in frameRMS.enumerated() where rms >= gate {
+            if firstVoiced == nil { firstVoiced = index }
+            lastVoiced = index
+            voicedFrames += 1
+        }
+        guard let firstVoiced, let lastVoiced else { return nil }
+        let voicedSampleCount = voicedFrames * frameSamples
+        guard voicedSampleCount >= minimumVoicedSamples else { return nil }
+
+        let lo = max(0, (firstVoiced - 2) * frameSamples)
+        let hi = min(centered.count, (lastVoiced + 3) * frameSamples)
+        guard hi - lo >= minimumTrimmedSamples else { return nil }
+
+        var trimmed = Array(centered[lo..<hi])
+        var rms: Float = 0
+        var peak: Float = 0
+        trimmed.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            vDSP_rmsqv(base, 1, &rms, vDSP_Length(buf.count))
+            vDSP_maxmgv(base, 1, &peak, vDSP_Length(buf.count))
+        }
+        guard rms > 1e-5, peak > 1e-5 else { return nil }
+
+        // Boost quiet far-field speech smoothly without altering normal-volume audio.
+        if rms < 0.035 {
+            var gain = min(Float(0.055) / rms, Float(0.95) / peak, Float(20.0))
+            if gain > 1.05 {
+                trimmed.withUnsafeMutableBufferPointer { buf in
+                    if let base = buf.baseAddress {
+                        vDSP_vsmul(base, 1, &gain, base, 1, vDSP_Length(buf.count))
+                    }
+                }
+            }
+        }
+
+        let voicedDuration = Double(voicedSampleCount) / Double(AudioFrame.rate)
+        return Prepared(samples: trimmed, voicedDuration: voicedDuration)
     }
 }
 
@@ -227,7 +503,12 @@ enum VoiceprintStore {
 }
 
 final class VoiceprintExtractor: @unchecked Sendable {
-    static let minimumSamples = 8_000 // 0.5 seconds at 16 kHz
+    struct Extraction: Sendable {
+        let embedding: [Float]
+        let voicedDuration: Double
+    }
+
+    static let minimumSamples = VoiceprintAudio.minimumInputSamples
 
     private let context: OpaquePointer
     private let dim: Int
@@ -255,11 +536,11 @@ final class VoiceprintExtractor: @unchecked Sendable {
 
     deinit { MRSpeakerDestroy(context) }
 
-    func extract(samples: [Float]) -> [Float]? {
-        guard samples.count >= Self.minimumSamples else { return nil }
+    func extractDetailed(samples: [Float]) -> Extraction? {
+        guard let prepared = VoiceprintAudio.prepare(samples: samples) else { return nil }
         var output = [Float](repeating: 0, count: dim)
         let written: Int32 = lock.withLock {
-            samples.withUnsafeBufferPointer { input in
+            prepared.samples.withUnsafeBufferPointer { input in
                 guard let base = input.baseAddress else { return 0 }
                 return output.withUnsafeMutableBufferPointer { dest in
                     guard let destBase = dest.baseAddress else { return 0 }
@@ -267,40 +548,75 @@ final class VoiceprintExtractor: @unchecked Sendable {
                 }
             }
         }
-        guard Int(written) == dim else { return nil }
-        return VoiceprintMath.normalize(output)
+        guard Int(written) == dim, let embedding = VoiceprintMath.normalize(output) else { return nil }
+        return Extraction(embedding: embedding, voicedDuration: prepared.voicedDuration)
+    }
+
+    func extract(samples: [Float]) -> [Float]? {
+        extractDetailed(samples: samples)?.embedding
     }
 }
 
 struct SessionSpeakerClusterer: Sendable {
+    struct Assignment: Equatable, Sendable {
+        let label: String
+        let promotedFrom: String?
+        let revision: Int
+    }
+
     private struct Cluster: Sendable {
         var label: String
         var centroid: [Float]
         var samples: [[Float]]
+        var weights: [Float]
+        var hitCount: Int
+
+        var isAutoLabel: Bool { label.hasPrefix("Speaker ") }
 
         func similarity(to unit: [Float]) -> Float {
-            var best = VoiceprintMath.dot(centroid, unit)
+            let centroidScore = VoiceprintMath.dot(centroid, unit)
+            guard samples.count > 1 else { return centroidScore }
+            var topSample: Float = -1
             for sample in samples {
                 let score = VoiceprintMath.dot(sample, unit)
-                if score > best { best = score }
+                if score > topSample { topSample = score }
             }
-            return best
+            // Anchor to the centroid to avoid single-linkage chaining drift across speakers.
+            return max(centroidScore, 0.65 * centroidScore + 0.35 * topSample)
         }
 
-        mutating func absorb(_ unit: [Float]) {
-            if samples.count < 8 {
+        mutating func absorb(_ unit: [Float], weight: Float = 1.0) {
+            hitCount += 1
+            let clampedWeight = min(2.5, max(0.5, weight))
+            if let duplicateIndex = samples.firstIndex(where: { VoiceprintMath.dot($0, unit) >= VoiceprintMath.duplicateSimilarityThreshold }) {
+                weights[duplicateIndex] = max(weights[duplicateIndex], clampedWeight)
+            } else if samples.count < 8 {
                 samples.append(unit)
+                weights.append(clampedWeight)
             } else {
                 samples.removeFirst()
+                weights.removeFirst()
                 samples.append(unit)
+                weights.append(clampedWeight)
             }
-            if let updated = VoiceprintMath.centroid(of: samples) {
+            if let updated = VoiceprintMath.weightedCentroid(of: samples, weights: weights) {
                 centroid = updated
             }
         }
     }
 
+    private struct TurnContext: Sendable {
+        var label: String
+        var embedding: [Float]
+        var endTime: Double?
+    }
+
     private var clusters: [Cluster] = []
+    private var enrolledSessionSamples: [String: [[Float]]] = [:]
+    private var enrolledSessionCentroids: [String: [Float]] = [:]
+    private var nextSpeakerNumber = 1
+    private var revisionCounter = 0
+    private var lastTurn: TurnContext?
     private let threshold: Float
     private let maxClusters: Int
 
@@ -311,60 +627,224 @@ struct SessionSpeakerClusterer: Sendable {
 
     mutating func reset() {
         clusters.removeAll(keepingCapacity: true)
+        enrolledSessionSamples.removeAll(keepingCapacity: true)
+        enrolledSessionCentroids.removeAll(keepingCapacity: true)
+        nextSpeakerNumber = 1
+        revisionCounter = 0
+        lastTurn = nil
     }
 
     func embeddings(for label: String) -> [[Float]] {
-        clusters.first(where: { $0.label == label })?.samples ?? []
+        if let clusterSamples = clusters.first(where: { $0.label == label })?.samples, !clusterSamples.isEmpty {
+            return clusterSamples
+        }
+        return enrolledSessionSamples[label] ?? []
     }
 
     mutating func renameCluster(from oldLabel: String, to newLabel: String) {
+        applySpeakerRename(from: oldLabel, to: newLabel, isEnrolled: false)
+    }
+
+    mutating func applySpeakerRename(from oldLabel: String, to newLabel: String, isEnrolled: Bool) {
+        if lastTurn?.label == oldLabel {
+            lastTurn?.label = newLabel
+        }
+        if isEnrolled {
+            if let index = clusters.firstIndex(where: { $0.label == oldLabel }) {
+                for sample in clusters[index].samples {
+                    recordEnrolledSessionSample(sample, for: newLabel)
+                }
+                clusters.remove(at: index)
+            }
+            if oldLabel != newLabel, let oldAdapted = enrolledSessionSamples.removeValue(forKey: oldLabel) {
+                enrolledSessionCentroids.removeValue(forKey: oldLabel)
+                for sample in oldAdapted {
+                    recordEnrolledSessionSample(sample, for: newLabel)
+                }
+            }
+            revisionCounter += 1
+            return
+        }
         guard let index = clusters.firstIndex(where: { $0.label == oldLabel }) else { return }
         if let existing = clusters.firstIndex(where: { $0.label == newLabel }), existing != index {
-            for sample in clusters[index].samples {
-                clusters[existing].absorb(sample)
+            for (sample, weight) in zip(clusters[index].samples, clusters[index].weights) {
+                clusters[existing].absorb(sample, weight: weight)
             }
             clusters.remove(at: index)
         } else {
             clusters[index].label = newLabel
         }
+        revisionCounter += 1
     }
 
     mutating func removeCluster(label: String) {
         clusters.removeAll { $0.label == label }
+        if lastTurn?.label == label {
+            lastTurn = nil
+        }
+    }
+
+    private mutating func recordEnrolledSessionSample(_ unit: [Float], for name: String) {
+        var list = enrolledSessionSamples[name] ?? []
+        if !list.contains(where: { VoiceprintMath.dot($0, unit) >= VoiceprintMath.duplicateSimilarityThreshold }) {
+            if list.count >= 8 {
+                list.removeFirst()
+            }
+            list.append(unit)
+            enrolledSessionSamples[name] = list
+            if let updated = VoiceprintMath.centroid(of: list) {
+                enrolledSessionCentroids[name] = updated
+            }
+        }
     }
 
     mutating func assign(_ embedding: [Float], enrolled: VoiceprintLibrary,
                          enrolledThreshold: Float = VoiceprintLibrary.defaultEnrolledThreshold) -> String? {
+        assignDetailed(embedding, enrolled: enrolled, enrolledThreshold: enrolledThreshold)?.label
+    }
+
+    mutating func assignDetailed(
+        _ embedding: [Float],
+        voicedDuration: Double = 1.5,
+        startTime: Double? = nil,
+        endTime: Double? = nil,
+        enrolled: VoiceprintLibrary,
+        enrolledThreshold: Float = VoiceprintLibrary.defaultEnrolledThreshold
+    ) -> Assignment? {
         guard let unit = VoiceprintMath.normalize(embedding) else { return nil }
-        if let matched = enrolled.match(unit, threshold: enrolledThreshold) {
-            return matched.name
+        let sampleWeight = Float(min(2.5, max(0.6, voicedDuration)))
+
+        let activeSpeaker: String?
+        if let last = lastTurn, let start = startTime, let lastEnd = last.endTime,
+           start >= lastEnd - 0.5, start - lastEnd <= 2.2 {
+            activeSpeaker = last.label
+        } else {
+            activeSpeaker = nil
         }
+
         var bestIndex: Int?
-        var bestScore: Float = -1
-        for (index, cluster) in clusters.enumerated() {
-            let score = cluster.similarity(to: unit)
-            if score > bestScore {
-                bestScore = score
+        var bestRawClusterScore: Float = -1
+        var bestEffectiveClusterScore: Float = -1
+        for (index, cluster) in clusters.enumerated() where cluster.centroid.count == unit.count {
+            let rawScore = cluster.similarity(to: unit)
+            let continuityBonus: Float = (activeSpeaker == cluster.label && rawScore >= 0.33) ? 0.04 : 0
+            let effective = rawScore + continuityBonus
+            if effective > bestEffectiveClusterScore {
+                bestEffectiveClusterScore = effective
+                bestRawClusterScore = rawScore
                 bestIndex = index
             }
         }
-        if let bestIndex, bestScore >= threshold {
-            // Only update the centroid on confident matches to prevent drift across speakers.
-            if bestScore >= threshold + 0.06 {
-                clusters[bestIndex].absorb(unit)
+
+        if let enrolledMatch = enrolled.matchBest(
+            unit,
+            threshold: enrolledThreshold,
+            activeSpeaker: activeSpeaker,
+            voicedDuration: voicedDuration,
+            sessionCentroids: enrolledSessionCentroids
+        ) {
+            let name = enrolledMatch.speaker.name
+            let beatsUnknownCluster = enrolledMatch.score >= enrolledThreshold
+                || enrolledMatch.score >= bestRawClusterScore - 0.03
+            if beatsUnknownCluster {
+                if enrolledMatch.score >= enrolledThreshold - 0.02, voicedDuration >= 0.85 {
+                    recordEnrolledSessionSample(unit, for: name)
+                    revisionCounter += 1
+                } else if enrolledSessionSamples[name] == nil {
+                    recordEnrolledSessionSample(unit, for: name)
+                    revisionCounter += 1
+                }
+                lastTurn = TurnContext(label: name, embedding: unit, endTime: endTime ?? startTime)
+                return Assignment(label: name, promotedFrom: nil, revision: revisionCounter)
             }
-            return clusters[bestIndex].label
         }
-        if clusters.count >= maxClusters, let bestIndex {
-            return clusters[bestIndex].label
+
+        if let bestIndex {
+            let target = clusters[bestIndex]
+            // A 1-sample cluster compares two noisy utterances directly (E[cos] ≈ cos^2 θ), so its initial bar is slightly lower.
+            var effectiveThreshold = target.samples.count == 1 ? max(0.36, threshold - 0.04) : threshold
+            if voicedDuration < 1.0 {
+                effectiveThreshold = max(0.34, effectiveThreshold - 0.04)
+            }
+
+            if bestEffectiveClusterScore >= effectiveThreshold {
+                let shouldAbsorb = target.samples.count < 3
+                    || (bestRawClusterScore >= effectiveThreshold + 0.03 && voicedDuration >= 0.80)
+                if shouldAbsorb {
+                    clusters[bestIndex].absorb(unit, weight: sampleWeight)
+                    revisionCounter += 1
+                } else {
+                    clusters[bestIndex].hitCount += 1
+                }
+
+                // Once a provisional auto-cluster accumulates >= 2 samples, its denoised centroid can confidently resolve to an enrolled speaker.
+                if clusters[bestIndex].isAutoLabel,
+                   clusters[bestIndex].samples.count >= 2,
+                   let promoted = enrolled.matchBest(
+                       clusters[bestIndex].centroid,
+                       threshold: enrolledThreshold - 0.02,
+                       voicedDuration: 2.5,
+                       sessionCentroids: enrolledSessionCentroids
+                   ),
+                   enrolled.speakers.count == 1 || promoted.margin >= 0.07 {
+                    let oldLabel = clusters[bestIndex].label
+                    let newName = promoted.speaker.name
+                    for sample in clusters[bestIndex].samples {
+                        recordEnrolledSessionSample(sample, for: newName)
+                    }
+                    clusters.remove(at: bestIndex)
+                    revisionCounter += 1
+                    lastTurn = TurnContext(label: newName, embedding: unit, endTime: endTime ?? startTime)
+                    return Assignment(label: newName, promotedFrom: oldLabel, revision: revisionCounter)
+                }
+
+                let assignedLabel = clusters[bestIndex].label
+                lastTurn = TurnContext(label: assignedLabel, embedding: unit, endTime: endTime ?? startTime)
+                return Assignment(label: assignedLabel, promotedFrom: nil, revision: revisionCounter)
+            }
         }
-        let label = "Speaker \(clusters.count + 1)"
-        clusters.append(Cluster(label: label, centroid: unit, samples: [unit]))
-        return label
+
+        // Very short active-turn continuations should not spawn noisy singleton clusters.
+        if voicedDuration < 0.90,
+           let last = lastTurn,
+           let start = startTime,
+           let lastEnd = last.endTime,
+           start >= lastEnd - 0.2,
+           start - lastEnd <= 1.2,
+           last.embedding.count == unit.count,
+           VoiceprintMath.dot(last.embedding, unit) >= 0.30 {
+            lastTurn = TurnContext(label: last.label, embedding: last.embedding, endTime: endTime ?? start)
+            return Assignment(label: last.label, promotedFrom: nil, revision: revisionCounter)
+        }
+
+        if clusters.count >= maxClusters {
+            if bestRawClusterScore < threshold - 0.06,
+               let staleIndex = clusters.firstIndex(where: { $0.isAutoLabel && $0.samples.count == 1 && $0.hitCount <= 1 }) {
+                clusters.remove(at: staleIndex)
+            } else if let bestIndex {
+                let assignedLabel = clusters[bestIndex].label
+                lastTurn = TurnContext(label: assignedLabel, embedding: unit, endTime: endTime ?? startTime)
+                return Assignment(label: assignedLabel, promotedFrom: nil, revision: revisionCounter)
+            }
+        }
+
+        let label = "Speaker \(nextSpeakerNumber)"
+        nextSpeakerNumber += 1
+        revisionCounter += 1
+        clusters.append(Cluster(label: label, centroid: unit, samples: [unit], weights: [sampleWeight], hitCount: 1))
+        lastTurn = TurnContext(label: label, embedding: unit, endTime: endTime ?? startTime)
+        return Assignment(label: label, promotedFrom: nil, revision: revisionCounter)
     }
 }
 
 final class VoiceprintMatcher: @unchecked Sendable {
+    struct Identification: Sendable {
+        let label: String
+        let clusterEmbeddings: [[Float]]
+        let promotedFrom: String?
+        let revision: Int
+    }
+
     private let extractor: VoiceprintExtractor
     private let lock = NSLock()
     private var library: VoiceprintLibrary
@@ -380,11 +860,12 @@ final class VoiceprintMatcher: @unchecked Sendable {
         self.clusterer = SessionSpeakerClusterer(threshold: clusterThreshold)
     }
 
-    static func makeIfReady(profileURL: URL = MurrPaths.voiceprint,
+    static func makeIfReady(library: VoiceprintLibrary? = nil,
+                            profileURL: URL = MurrPaths.voiceprint,
                             modelURL: URL = ModelAssets.voiceprintModelURL) -> VoiceprintMatcher? {
         guard let extractor = try? VoiceprintExtractor(modelURL: modelURL) else { return nil }
-        let library = VoiceprintStore.load(from: profileURL)
-        return VoiceprintMatcher(library: library, extractor: extractor)
+        let loaded = library ?? VoiceprintStore.load(from: profileURL)
+        return VoiceprintMatcher(library: loaded, extractor: extractor)
     }
 
     func updateLibrary(_ updated: VoiceprintLibrary) {
@@ -409,21 +890,33 @@ final class VoiceprintMatcher: @unchecked Sendable {
         lock.withLock {
             if let updatedLibrary {
                 library = updatedLibrary
-                clusterer.removeCluster(label: oldLabel)
+                clusterer.applySpeakerRename(from: oldLabel, to: newLabel, isEnrolled: true)
             } else {
-                clusterer.renameCluster(from: oldLabel, to: newLabel)
+                clusterer.applySpeakerRename(from: oldLabel, to: newLabel, isEnrolled: false)
             }
         }
     }
 
-    func identify(samples: [Float]) -> (label: String, clusterEmbeddings: [[Float]])? {
-        guard let embedding = extractor.extract(samples: samples) else { return nil }
+    func identify(samples: [Float], startTime: Double? = nil, endTime: Double? = nil) -> Identification? {
+        guard let extracted = extractor.extractDetailed(samples: samples) else { return nil }
         return lock.withLock {
-            guard let label = clusterer.assign(embedding, enrolled: library, enrolledThreshold: enrolledThreshold) else {
+            guard let assignment = clusterer.assignDetailed(
+                extracted.embedding,
+                voicedDuration: extracted.voicedDuration,
+                startTime: startTime,
+                endTime: endTime,
+                enrolled: library,
+                enrolledThreshold: enrolledThreshold
+            ) else {
                 return nil
             }
-            let samples = clusterer.embeddings(for: label)
-            return (label, samples.isEmpty ? [embedding] : samples)
+            let samples = clusterer.embeddings(for: assignment.label)
+            return Identification(
+                label: assignment.label,
+                clusterEmbeddings: samples.isEmpty ? [extracted.embedding] : samples,
+                promotedFrom: assignment.promotedFrom,
+                revision: assignment.revision
+            )
         }
     }
 }
@@ -651,13 +1144,14 @@ final class VoiceprintEnrollment {
         if total < minChunk * 2 {
             return [samples]
         }
-        let half = total / 2
-        let midStart = max(0, (total - minChunk) / 2)
-        let midEnd = min(total, midStart + minChunk)
+        let window = min(total, Int(Double(AudioFrame.rate) * 2.4))
+        let midStart = max(0, (total - window) / 2)
+        let tailStart = max(0, total - window)
         return [
-            Array(samples[0..<half]),
-            Array(samples[midStart..<midEnd]),
-            Array(samples[half..<total])
+            samples, // Full 5s anchor for low-variance global statistics
+            Array(samples[0..<window]),
+            Array(samples[midStart..<(midStart + window)]),
+            Array(samples[tailStart..<total])
         ]
     }
 }

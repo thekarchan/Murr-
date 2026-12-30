@@ -190,11 +190,18 @@ final class MurrController {
     func refreshActiveVoiceprint() {
         guard let session = active?.session else { return }
         let enabled = preferences.voiceprintEnabled
+        let currentLibrary = voiceprint.library
         Task {
-            let matcher: VoiceprintMatcher? = enabled
-                ? await Task.detached(priority: .utility) { VoiceprintMatcher.makeIfReady() }.value
-                : nil
-            await session.setVoiceprint(matcher)
+            if !enabled {
+                await session.setVoiceprint(nil)
+            } else if await session.updateVoiceprintLibraryIfActive(currentLibrary) {
+                return
+            } else {
+                let matcher = await Task.detached(priority: .utility) {
+                    VoiceprintMatcher.makeIfReady(library: currentLibrary)
+                }.value
+                await session.setVoiceprint(matcher)
+            }
         }
     }
 
@@ -314,8 +321,9 @@ final class MurrController {
         }
         let entry = ArchiveEntry(title: source.title, source: source.title, started: take.started)
         let captureID = UUID()
+        let currentLibrary = voiceprint.library
         let matcher: VoiceprintMatcher? = preferences.voiceprintEnabled
-            ? await Task.detached(priority: .utility) { VoiceprintMatcher.makeIfReady() }.value
+            ? await Task.detached(priority: .utility) { VoiceprintMatcher.makeIfReady(library: currentLibrary) }.value
             : nil
         let vadDetector: SileroVadDetector? = preferences.neuralVadEnabled
             ? await Task.detached(priority: .utility) { SileroVadDetector.makeIfReady() }.value
@@ -425,6 +433,11 @@ final class MurrController {
             if isCurrent, currentArchiveID == session {
                 live.replace(caption)
                 detectChange(caption.sourceLanguage)
+            }
+        case .renameSpeaker(let session, let oldLabel, let newLabel):
+            markArchiveChanged()
+            if isCurrent, currentArchiveID == session {
+                live.renameSpeaker(from: oldLabel, to: newLabel)
             }
         case .activeTrack where isCurrent:
             refreshSourceBadge()

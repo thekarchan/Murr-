@@ -5,6 +5,7 @@ enum SessionUpdate: Sendable {
     case draft(UUID, String, Bool)
     case caption(UUID, Caption)
     case replaceCaption(UUID, Caption)
+    case renameSpeaker(UUID, String, String)
     case activeTrack
     case voice(Bool)
     case notice(String)
@@ -64,6 +65,12 @@ actor CaptionSession {
         if matcher == nil {
             audioWindow = AudioWindowBuffer()
         }
+    }
+
+    func updateVoiceprintLibraryIfActive(_ library: VoiceprintLibrary) -> Bool {
+        guard let voiceprint else { return false }
+        voiceprint.updateLibrary(library)
+        return true
     }
 
     func renameSpeaker(from oldLabel: String, to newLabel: String, updatedLibrary: VoiceprintLibrary?) {
@@ -233,17 +240,45 @@ actor CaptionSession {
                 return
             }
             var rawRelative = relativeCaption(caption, in: segment)
-            var capturedEmbeddings: (label: String, vectors: [[Float]])?
+            var capturedEmbeddings: (label: String, vectors: [[Float]], revision: Int)?
+            var promotedCluster: (from: String, to: String)?
             if let voiceprint {
                 let pcm = audioWindow.slice(from: caption.start, to: caption.end)
-                if let detected = voiceprint.identify(samples: pcm) {
+                var identification = voiceprint.identify(samples: pcm, startTime: rawRelative.start, endTime: rawRelative.end)
+                if identification == nil,
+                   let previous = lastCaption,
+                   previous.segmentID == segment.entry.id,
+                   previous.display.speaker == nil,
+                   rawRelative.start - previous.display.end <= 1.2 {
+                    let combinedStart = max(caption.end - 8.0, segment.offset + previous.display.start)
+                    let combinedPCM = audioWindow.slice(from: combinedStart, to: caption.end)
+                    identification = voiceprint.identify(
+                        samples: combinedPCM,
+                        startTime: max(0, combinedStart - segment.offset),
+                        endTime: rawRelative.end
+                    )
+                }
+                if let detected = identification {
                     rawRelative.speaker = detected.label
-                    capturedEmbeddings = (detected.label, detected.clusterEmbeddings)
+                    capturedEmbeddings = (detected.label, detected.clusterEmbeddings, detected.revision)
+                    if let promotedFrom = detected.promotedFrom, promotedFrom != detected.label {
+                        promotedCluster = (promotedFrom, detected.label)
+                        if var last = lastCaption, last.segmentID == segment.entry.id, last.display.speaker == promotedFrom {
+                            last.display.speaker = detected.label
+                            lastCaption = last
+                        }
+                    }
                 } else if let previous = lastCaption,
                           previous.segmentID == segment.entry.id,
-                          rawRelative.start - previous.display.end <= 1.5 {
+                          rawRelative.start - previous.display.end <= 0.85 {
                     rawRelative.speaker = previous.display.speaker
                 }
+            }
+
+            if let promoted = promotedCluster {
+                try? await store.renameSpeaker(from: promoted.from, to: promoted.to, in: segment.entry.id)
+                savedSpeakerCounts[segment.entry.id]?.removeValue(forKey: promoted.from)
+                await update(.renameSpeaker(segment.entry.id, promoted.from, promoted.to))
             }
 
             let mergePrevious: (segmentID: UUID, display: Caption, raw: String)?
@@ -291,10 +326,10 @@ actor CaptionSession {
                 try await store.append(display, to: segment.entry)
             }
             if let captured = capturedEmbeddings, !captured.vectors.isEmpty {
-                let previousCount = savedSpeakerCounts[segment.entry.id]?[captured.label] ?? 0
-                if captured.vectors.count > previousCount {
+                let previousRevision = savedSpeakerCounts[segment.entry.id]?[captured.label] ?? -1
+                if captured.revision > previousRevision {
                     try? await store.saveSpeakerEmbeddings(captured.vectors, label: captured.label, in: segment.entry.id)
-                    savedSpeakerCounts[segment.entry.id, default: [:]][captured.label] = captured.vectors.count
+                    savedSpeakerCounts[segment.entry.id, default: [:]][captured.label] = captured.revision
                 }
             }
             if let savedIndex = segments.firstIndex(where: { $0.entry.id == segment.entry.id }),

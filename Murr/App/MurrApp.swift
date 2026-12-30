@@ -11,14 +11,15 @@ struct MurrApp: App {
                 CommandMenu("Captions") {
                     Button(delegate.controller.phase.isListening ? "Stop Recognition" : "Start Recognition") { delegate.toggleCapture() }
                         .disabled(delegate.controller.phase.busy)
-                    Button(delegate.controller.preferences.displayMode.hidesOverlay ? "Switch to Live Captions" : "Switch to Background Transcription") {
-                        delegate.toggleDisplayMode()
-                    }
+                    Toggle("Show Live Captions on Desktop", isOn: Binding(
+                        get: { delegate.controller.preferences.showLiveCaptionsOnDesktop },
+                        set: { delegate.setShowLiveCaptionsOnDesktop($0) }
+                    ))
                     Button("Show or Hide Captions") { delegate.toggleOverlay() }
-                        .disabled(delegate.controller.preferences.displayMode.hidesOverlay)
+                        .disabled(!delegate.controller.preferences.showLiveCaptionsOnDesktop)
                     Button("Switch Audio Source") { delegate.toggleAudioSource() }
                         .disabled(delegate.controller.phase.busy)
-                    if !delegate.controller.preferences.displayMode.hidesOverlay, NSScreen.screens.count > 1 {
+                    if delegate.controller.preferences.showLiveCaptionsOnDesktop, NSScreen.screens.count > 1 {
                         Button("Move Captions to Next Display") { delegate.moveOverlay() }
                     }
                     if delegate.controller.phase.isListening {
@@ -99,8 +100,8 @@ final class MurrAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
                 || old.captionMode != new.captionMode || old.translates != new.translates {
                 self.overlay.apply()
             }
-            if old.displayMode != new.displayMode {
-                if !new.displayMode.hidesOverlay {
+            if old.showLiveCaptionsOnDesktop != new.showLiveCaptionsOnDesktop {
+                if new.showLiveCaptionsOnDesktop {
                     self.userHidden = false
                 }
                 self.manualShowOverride = false
@@ -164,7 +165,7 @@ final class MurrAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
                     self.showOnboarding()
                 }
             }
-        } else if controller.preferences.displayMode.hidesOverlay {
+        } else if !controller.preferences.showLiveCaptionsOnDesktop {
             showArchive()
         } else if !overlay.visible {
             revealOverlay()
@@ -203,12 +204,12 @@ final class MurrAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         add(controller.phase.isListening ? "Stop Recognition" : "Start Recognition",
             icon: controller.phase.isListening ? "stop.fill" : "play.fill",
             selector: controller.phase.busy ? nil : #selector(toggleCapture), shortcut: .capture, to: menu)
-        let background = add("Background Transcription", icon: "eye.slash",
-                             selector: #selector(toggleDisplayMode), shortcut: .backgroundMode, to: menu)
-        background.state = controller.preferences.displayMode.hidesOverlay ? .on : .off
-        if !controller.preferences.displayMode.hidesOverlay {
+        let desktopCaptions = add("Show Live Captions on Desktop", icon: "captions.bubble",
+                                  selector: #selector(toggleDesktopCaptions), shortcut: .backgroundMode, to: menu)
+        desktopCaptions.state = controller.preferences.showLiveCaptionsOnDesktop ? .on : .off
+        if controller.preferences.showLiveCaptionsOnDesktop {
             add(overlay.visible ? "Hide Captions" : "Show Captions",
-                icon: "captions.bubble", selector: #selector(toggleOverlay), shortcut: .visibility, to: menu)
+                icon: overlay.visible ? "eye.slash" : "eye", selector: #selector(toggleOverlay), shortcut: .visibility, to: menu)
             if overlay.visible, NSScreen.screens.count > 1 {
                 add("Move Captions to Next Display", icon: "display.2", selector: #selector(moveOverlay), to: menu)
             }
@@ -260,7 +261,7 @@ final class MurrAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     }
 
     private func updateStatusIcon() {
-        let background = controller.preferences.displayMode.hidesOverlay
+        let background = !controller.preferences.showLiveCaptionsOnDesktop
         let visual: StatusIconVisual
         switch controller.phase {
         case .idle:
@@ -397,7 +398,7 @@ final class MurrAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         case .newArchive: splitArchive()
         case .pin: togglePin()
         case .switchSource: toggleAudioSource()
-        case .backgroundMode: toggleDisplayMode()
+        case .backgroundMode: toggleDesktopCaptions()
         }
     }
 
@@ -406,11 +407,14 @@ final class MurrAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     @objc private func togglePin() { controller.preferences.pinned.toggle() }
     @objc fileprivate func toggleAudioSource() { controller.toggleAudioSource() }
     @objc fileprivate func moveOverlay() { overlay.moveToNextDisplay() }
-    @objc fileprivate func toggleDisplayMode() {
-        controller.preferences.displayMode = controller.preferences.displayMode.hidesOverlay ? .overlay : .background
+    fileprivate func setShowLiveCaptionsOnDesktop(_ enabled: Bool) {
+        controller.preferences.showLiveCaptionsOnDesktop = enabled
+    }
+    @objc fileprivate func toggleDesktopCaptions() {
+        controller.preferences.showLiveCaptionsOnDesktop.toggle()
     }
     @objc fileprivate func toggleOverlay() {
-        guard !controller.preferences.displayMode.hidesOverlay else { return }
+        guard controller.preferences.showLiveCaptionsOnDesktop else { return }
         if overlay.visible {
             userHidden = true
             manualShowOverride = false
@@ -421,7 +425,7 @@ final class MurrAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
     }
 
     private func revealOverlay() {
-        guard !controller.preferences.displayMode.hidesOverlay else { return }
+        guard controller.preferences.showLiveCaptionsOnDesktop else { return }
         userHidden = false
         if controller.preferences.hideWhenPaused {
             if controller.live.hasCaptions, controller.phase.isListening {
@@ -445,7 +449,7 @@ final class MurrAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NS
         }
 
         let shouldShow = OverlayVisibilityPolicy.shouldShow(
-            displayMode: controller.preferences.displayMode,
+            showLiveCaptionsOnDesktop: controller.preferences.showLiveCaptionsOnDesktop,
             userHidden: userHidden,
             hasPersistentNotice: live.persistentNotice != nil,
             hideWhenPaused: controller.preferences.hideWhenPaused,

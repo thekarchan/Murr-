@@ -136,3 +136,81 @@ import Testing
     try await store.clearAllSpeakerEmbeddings()
     #expect(try await store.speakerEmbeddings(label: "Alice", in: session.id).isEmpty)
 }
+
+@Test func voiceprintAudioPreparesFarFieldSpeechAndRejectsSilencePaddedClicks() {
+    let rate = AudioFrame.rate
+    let halfSecSilence = [Float](repeating: 0.0001, count: rate / 2)
+    // 0.25s voiced burst padded with 1.0s silence: raw length is 1.25s (>= 0.5s), but voiced speech is too short.
+    let briefBurst = (0..<(rate / 4)).map { i in Float(sin(Double(i) * 0.12)) * 0.05 }
+    #expect(VoiceprintAudio.prepare(samples: halfSecSilence + briefBurst + halfSecSilence) == nil)
+
+    // 1.0s quiet far-field speech (-36 dB, RMS ~0.011) with DC offset and 1.0s leading/trailing silence.
+    let quietSpeech = (0..<rate).map { i -> Float in
+        0.015 + Float(sin(Double(i) * 0.09)) * 0.016
+    }
+    let paddedQuiet = halfSecSilence.map { $0 + 0.015 } + quietSpeech + halfSecSilence.map { $0 + 0.015 }
+    let prepared = VoiceprintAudio.prepare(samples: paddedQuiet)
+    #expect(prepared != nil)
+    if let prepared {
+        #expect(prepared.voicedDuration >= 0.95 && prepared.voicedDuration <= 1.05)
+        // Trimmed out most of the 1.0s dead silence padding while keeping onset/offset margin.
+        #expect(prepared.samples.count <= rate + 5 * VoiceprintAudio.frameSamples)
+        let peak = prepared.samples.map { abs($0) }.max() ?? 0
+        #expect(peak > 0.04 && peak <= 0.96)
+    }
+}
+
+@Test func voiceprintSanitizationPrunesNoiseDuplicatesAndPreservesAnchors() throws {
+    // Realistic enrollment embeddings (~0.82 mutual cosine similarity, distinct enough not to be >0.985 duplicates)
+    let coreA: [Float] = [0.92, 0.38, 0.08, 0.0, 0.0, 0.0]
+    let coreB: [Float] = [0.90, -0.18, 0.39, 0.0, 0.0, 0.0]
+    let coreC: [Float] = [0.89, 0.12, -0.22, 0.38, 0.0, 0.0]
+    let duplicateA: [Float] = [0.921, 0.379, 0.080, 0.0, 0.0, 0.0] // dot > 0.999 with coreA
+    let pureNoise: [Float] = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]        // orthogonal noise outlier
+    let crossChannel: [Float] = [0.32, 0.05, 0.02, 0.0, 0.94, 0.0] // ~0.30 similarity to core
+
+    let speaker = try #require(EnrolledSpeaker(
+        name: "Me",
+        isMe: true,
+        embeddings: [coreA, coreB, coreC, duplicateA, pureNoise, pureNoise, crossChannel]
+    ))
+    // duplicateA collapsed into coreA, both pureNoise copies deduped & pruned, 3 core + 1 crossChannel kept = 4 embeddings.
+    #expect(speaker.sampleCount == 4)
+    #expect(speaker.similarity(to: pureNoise) < 0.15)
+    #expect(speaker.similarity(to: coreA) > 0.85)
+}
+
+@Test func sessionClustererConsolidatesNoisyShortTurnsPromotesToEnrolledAndAvoidsLabelCollision() throws {
+    // True speaker direction along axis 0, with high-dimensional orthogonal phonetic noise on individual short clips.
+    let alice = try #require(EnrolledSpeaker(name: "Alice", embeddings: [[1, 0, 0, 0, 0, 0]]))
+    let library = VoiceprintLibrary(speakers: [alice])
+    var clusterer = SessionSpeakerClusterer()
+
+    // u1: short noisy utterance of Alice (cos = 0.41 < single-utterance match bar -> provisional Speaker 1).
+    let rawU1 = clusterer.assignDetailed([0.41, 0.64, 0.65, 0, 0, 0], voicedDuration: 0.9, startTime: 0.0, endTime: 0.9, enrolled: library)
+    let u1 = try #require(rawU1)
+    #expect(u1.label == "Speaker 1")
+    #expect(u1.promotedFrom == nil)
+
+    // Distinct unknown speaker -> Speaker 2.
+    let rawUnknownB = clusterer.assignDetailed([0, 0, 0, 1, 0, 0], voicedDuration: 1.5, startTime: 1.2, endTime: 2.7, enrolled: library)
+    let unknownB = try #require(rawUnknownB)
+    #expect(unknownB.label == "Speaker 2")
+
+    // u2 clusters with Speaker 1 (dot ≈ 0.402 >= 0.39), and their denoised 2-utterance centroid aligns with Alice (cos ≈ 0.56 >= 0.48),
+    // automatically promoting Speaker 1 -> Alice!
+    let rawU2 = clusterer.assignDetailed([0.44, 0.60, -0.25, 0, -0.62, 0], voicedDuration: 1.3, startTime: 3.0, endTime: 4.3, enrolled: library)
+    let u2 = try #require(rawU2)
+    #expect(u2.label == "Alice")
+    #expect(u2.promotedFrom == "Speaker 1")
+
+    // Session adaptation also learned Alice's room acoustic shift along axis 1, so a subsequent shifted clip matches Alice directly.
+    let rawU3 = clusterer.assignDetailed([0.38, 0.85, 0.20, 0, -0.30, 0], voicedDuration: 1.1, startTime: 4.8, endTime: 5.9, enrolled: library)
+    let u3 = try #require(rawU3)
+    #expect(u3.label == "Alice")
+
+    // Next brand-new unknown speaker gets Speaker 3, never colliding with existing Speaker 2 after Speaker 1 was promoted.
+    let rawUnknownC = clusterer.assignDetailed([0, 0, 0, 0, 0, 1], voicedDuration: 1.5, startTime: 7.0, endTime: 8.5, enrolled: library)
+    let unknownC = try #require(rawUnknownC)
+    #expect(unknownC.label == "Speaker 3")
+}

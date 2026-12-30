@@ -70,7 +70,7 @@ enum ShortcutAction: Int, Identifiable, CaseIterable, Codable {
         case .newArchive: "New Archive"
         case .pin: "Toggle Always on Top"
         case .switchSource: "Switch Audio Source"
-        case .backgroundMode: "Toggle Background Transcription"
+        case .backgroundMode: "Toggle Desktop Live Captions"
         }
     }
     var standard: HotKey {
@@ -152,7 +152,7 @@ struct Preferences: Codable, Equatable {
     var microphoneUID: String?
     var microphoneNoiseThresholdDB = VoiceGate.defaultMicrophoneThresholdDB
     var neuralVadEnabled = true
-    var displayMode = DisplayMode.overlay
+    var showLiveCaptionsOnDesktop = true
     var pinned = true
     var hideWhenPaused = false
     var captionMode = CaptionMode.bilingual
@@ -168,22 +168,33 @@ struct Preferences: Codable, Equatable {
     var shortcuts: [ShortcutAction: HotKey] = [:]
 
     private enum CodingKeys: String, CodingKey {
-        case mode, microphoneUID, microphoneNoiseThresholdDB, neuralVadEnabled, displayMode, pinned, hideWhenPaused, captionMode, appearance
+        case mode, microphoneUID, microphoneNoiseThresholdDB, neuralVadEnabled, showLiveCaptionsOnDesktop, pinned, hideWhenPaused, captionMode, appearance
         case sourceLanguage, targetLanguage, translates, languageNotices
         case engine, model, lowLatency, voiceprintEnabled, shortcuts
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
+        case displayMode
     }
 
     init() {}
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
         mode = (try? container.decodeIfPresent(InputMode.self, forKey: .mode)) ?? .system
         microphoneUID = try? container.decodeIfPresent(String.self, forKey: .microphoneUID)
         microphoneNoiseThresholdDB = VoiceGate.clampThresholdDB(
             (try? container.decodeIfPresent(Double.self, forKey: .microphoneNoiseThresholdDB)) ?? VoiceGate.defaultMicrophoneThresholdDB
         )
         neuralVadEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .neuralVadEnabled)) ?? true
-        displayMode = (try? container.decodeIfPresent(DisplayMode.self, forKey: .displayMode)) ?? .overlay
+        if let saved = try? container.decodeIfPresent(Bool.self, forKey: .showLiveCaptionsOnDesktop) {
+            showLiveCaptionsOnDesktop = saved
+        } else if let legacyMode = try? legacy.decodeIfPresent(String.self, forKey: .displayMode) {
+            showLiveCaptionsOnDesktop = legacyMode != "Background Transcription"
+        } else {
+            showLiveCaptionsOnDesktop = true
+        }
         pinned = (try? container.decodeIfPresent(Bool.self, forKey: .pinned)) ?? true
         hideWhenPaused = (try? container.decodeIfPresent(Bool.self, forKey: .hideWhenPaused)) ?? false
         captionMode = (try? container.decodeIfPresent(CaptionMode.self, forKey: .captionMode)) ?? .bilingual
@@ -208,14 +219,14 @@ struct Preferences: Codable, Equatable {
 
 enum OverlayVisibilityPolicy {
     static func shouldShow(
-        displayMode: DisplayMode,
+        showLiveCaptionsOnDesktop: Bool,
         userHidden: Bool,
         hasPersistentNotice: Bool,
         hideWhenPaused: Bool,
         manualShowOverride: Bool,
         inStandby: Bool
     ) -> Bool {
-        if displayMode.hidesOverlay {
+        if !showLiveCaptionsOnDesktop {
             return false
         }
         if userHidden {

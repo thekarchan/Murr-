@@ -93,19 +93,17 @@ struct SettingsView: View {
                     }
             }
             Section {
-                Picker("Mode", selection: $controller.preferences.displayMode) {
-                    ForEach(DisplayMode.allCases) { Text($0.rawValue).tag($0) }
-                }
-            } header: {
-                Text("Display Mode")
-            } footer: {
-                Text(controller.preferences.displayMode.summary)
-            }
-            Section("Caption Window") {
+                Toggle("Show Live Captions on Desktop", isOn: $controller.preferences.showLiveCaptionsOnDesktop)
                 Toggle("Always on Top", isOn: $controller.preferences.pinned)
-                    .disabled(controller.preferences.displayMode.hidesOverlay)
+                    .disabled(!controller.preferences.showLiveCaptionsOnDesktop)
                 Toggle("Hide on Desktop When Paused", isOn: $controller.preferences.hideWhenPaused)
-                    .disabled(controller.preferences.displayMode.hidesOverlay)
+                    .disabled(!controller.preferences.showLiveCaptionsOnDesktop)
+            } header: {
+                Text("Caption Window")
+            } footer: {
+                Text(controller.preferences.showLiveCaptionsOnDesktop
+                     ? "Show live captions on the desktop while saving transcripts to Archives."
+                     : "Desktop captions and mascot are hidden. Audio continues to be transcribed and saved to Archives in the background.")
             }
             Section("Global Shortcuts") {
                 ForEach(ShortcutAction.allCases) { action in
