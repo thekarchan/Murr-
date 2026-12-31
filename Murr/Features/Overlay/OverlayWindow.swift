@@ -38,6 +38,12 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
     private var dodgeAnimatingUntil: TimeInterval = 0
     private var lastDodgeEndTime: TimeInterval = 0
     private var lastHoverQuipTime: TimeInterval = 0
+    /// Where the mascot rested before its first playful dodge; it glides back here once play ends.
+    private var dodgeHomeOrigin: NSPoint?
+    private var returnHomeTask: Task<Void, Never>?
+    private var returningHomeUntil: TimeInterval = 0
+    private static let returnHomeDelay: Double = 2.4
+    private static let returnHomeNearDistance: CGFloat = 150
     private var expandedFrame: NSRect = .zero
     private var isCompact = false
     private var isMorphing = false
@@ -94,6 +100,7 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
         if !visible { show() }
         guard let panel = window as? FloatingCaptionPanel else { return }
         if isMorphing { finishMorph(on: panel) }
+        clearDodgeHome()
         let current = panel.screen ?? screens[0]
         let index = screens.firstIndex(of: current) ?? 0
         let targetScreen = screens[(index + 1) % screens.count]
@@ -107,6 +114,7 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
     func hide() {
         guard visible || window?.isVisible == true else { return }
         visible = false
+        snapHomeIfDisplaced()
         stopStandbyInteractionMonitors()
         dismissSpeechBubble(animated: false)
         playState.reset()
@@ -151,6 +159,7 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
 
         morphSettleTask?.cancel()
         morphSettleTask = nil
+        clearDodgeHome()
         isCompact = compact
         panel.isCompactMode = compact
         if !compact {
@@ -323,6 +332,13 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
     func windowDidEndLiveResize(_ notification: Notification) { saveFrame() }
     func windowDidMove(_ notification: Notification) {
         saveFrame()
+        let now = Date.timeIntervalSinceReferenceDate
+        if isCompact, !isMorphing, dodgeHomeOrigin != nil,
+           now >= dodgeAnimatingUntil, now >= returningHomeUntil,
+           NSEvent.pressedMouseButtons != 0 {
+            // The user dragged the mascot somewhere new; that becomes its resting place.
+            clearDodgeHome()
+        }
         if isCompact, !isMorphing {
             repositionSpeechBubble()
             playState.noteActivity()
@@ -543,6 +559,9 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
 
         if distSq >= 230 * 230 {
             if playState.lookTarget != nil { playState.lookTarget = nil }
+            if dodgeHomeOrigin != nil, returnHomeTask == nil {
+                scheduleReturnHome(after: 0.8)
+            }
             return
         }
 
@@ -597,6 +616,11 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
         let moveLen = hypot(moveX, moveY)
         guard moveLen >= 18 else { return }
 
+        if dodgeHomeOrigin == nil {
+            dodgeHomeOrigin = origin
+        }
+        scheduleReturnHome(after: Self.returnHomeDelay)
+
         dodgeBudget -= 1
         if dodgeBudget <= 0 {
             dodgeCooldownUntil = now + Double.random(in: 13...18)
@@ -622,7 +646,11 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
     }
 
     private func handleMascotHoverChange(_ hovering: Bool) {
-        guard hovering, canPlayStandby else { return }
+        if !hovering {
+            if dodgeHomeOrigin != nil { scheduleReturnHome(after: Self.returnHomeDelay) }
+            return
+        }
+        guard canPlayStandby else { return }
         let now = Date.timeIntervalSinceReferenceDate
         playState.noteActivity()
         if now - lastDodgeEndTime < 4.2 && dodgeBudget == 0 {
@@ -633,6 +661,77 @@ final class OverlayWindow: NSObject, NSWindowDelegate {
             lastHoverQuipTime = now
             showSpeech(kind: .hover, duration: 2.4)
         }
+    }
+
+    /// Glides the mascot back to where it rested before dodging, once the pointer has left and play has ended.
+    private func scheduleReturnHome(after delay: Double) {
+        returnHomeTask?.cancel()
+        guard dodgeHomeOrigin != nil else {
+            returnHomeTask = nil
+            return
+        }
+        returnHomeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self else { return }
+            self.returnHomeTask = nil
+            self.returnHomeIfIdle()
+        }
+    }
+
+    private func returnHomeIfIdle() {
+        guard let home = dodgeHomeOrigin else { return }
+        guard visible, isCompact, !isMorphing, let panel = window as? FloatingCaptionPanel, panel.isVisible else {
+            return
+        }
+        let now = Date.timeIntervalSinceReferenceDate
+        let cursor = NSEvent.mouseLocation
+        let frame = panel.frame
+        let stillPlaying = now < dodgeAnimatingUntil
+            || NSEvent.pressedMouseButtons != 0
+            || hypot(cursor.x - frame.midX, cursor.y - frame.midY) < Self.returnHomeNearDistance
+        if stillPlaying {
+            scheduleReturnHome(after: 1.0)
+            return
+        }
+
+        let screen = panel.screen ?? NSScreen.screens.first(where: { $0.frame.contains(home) }) ?? NSScreen.main
+        var target = home
+        if let visibleFrame = screen?.visibleFrame {
+            target.x = max(visibleFrame.minX, min(visibleFrame.maxX - frame.width, target.x))
+            target.y = max(visibleFrame.minY, min(visibleFrame.maxY - frame.height, target.y))
+        }
+        dodgeHomeOrigin = nil
+        guard hypot(target.x - frame.minX, target.y - frame.minY) >= 1 else { return }
+
+        let targetFrame = NSRect(origin: target, size: frame.size)
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            panel.setFrame(targetFrame, display: true)
+            repositionSpeechBubble(anchorFrame: targetFrame)
+            return
+        }
+        returningHomeUntil = now + 0.55
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.45
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.32, 0.72, 0.0, 1.0)
+            panel.animator().setFrame(targetFrame, display: true)
+        }
+        repositionSpeechBubble(anchorFrame: targetFrame, animated: true)
+    }
+
+    /// Immediately restores the resting position (used when the mascot is hidden mid-play).
+    private func snapHomeIfDisplaced() {
+        returnHomeTask?.cancel()
+        returnHomeTask = nil
+        guard let home = dodgeHomeOrigin else { return }
+        dodgeHomeOrigin = nil
+        guard isCompact, !isMorphing, let panel = window as? FloatingCaptionPanel else { return }
+        panel.setFrameOrigin(home)
+    }
+
+    private func clearDodgeHome() {
+        returnHomeTask?.cancel()
+        returnHomeTask = nil
+        dodgeHomeOrigin = nil
     }
 
     private func handleCompactTap() {
